@@ -481,6 +481,7 @@ def test_stop_during_the_machine_wait(env, machine_home):
     (env.root / "run" / "STOP").touch()
     t.join(30)
     assert not t.is_alive() and env.claude_calls() == []
+    assert not (env.root / "run" / "STOP").exists()  # stop-signal-used-up-once-obeyed D1
     other.close()
 
 

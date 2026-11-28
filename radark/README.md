@@ -362,7 +362,16 @@ Assumes: reviews accept the work; no question escalates or goes to triage; no pe
 ```
 
 **Pause / stop:** create `<run_dir>/PAUSE` (the running session finishes, no new one starts until the file is
-removed) or `<run_dir>/STOP` (exit cleanly between sessions). To stop at a time on the clock, start the run with
+removed) or `<run_dir>/STOP` (exit cleanly between sessions; with parallel sessions the running ones finish first).
+`STOP` works once: the run that ends on it removes the file (`STOP file found; removed it, exiting.`, run-log event
+`stop` with `consumed`), so the next run starts as usual; while running sessions finish, the file stays and `status`
+shows `STOP requested at 22:09: no new step starts; the run ends after the running sessions.` A `STOP` or `WRAP_UP`
+file present when a run starts (`run`, `run --once`, `once`, `run --goal`) is never removed by the dispatcher and
+never obeyed silently: the start names it (`STOP from 2026-11-27 22:09 found - left from an earlier run? Not
+starting; the file stays. Delete <run_dir>/STOP to run.`, run-log event `stop_signal_left`) and ends before its first
+step (exit 0); delete the file to run. `dry-run` prints the same line (`Would not start:`) before its usual output,
+and `status` without a running run says `A STOP file from 2026-11-27 22:09 exists but no run is running; the next
+run will not start until you delete it.` To stop at a time on the clock, start the run with
 `--until WHEN` (`run`, `run --once`, `run --goal`, `dry-run`): `HH:MM` is the next such moment (today, or tomorrow
 if it has passed or is the current minute), `YYYY-MM-DD HH:MM` (or `YYYY-MM-DDTHH:MM`) a full date and time; local
 wall-clock time, so time the computer sleeps counts (unlike `--max-hours`, which counts awake time). From that moment
@@ -394,8 +403,8 @@ asks it to start no new work, wait for a command it started (also in the backgro
 what works, for apply check off finished tasks and write the open ones under `Left for a later run` in `tasks.md`,
 and not to report the handover done unless the phase is complete (see **Wrap-up**). The running command is never
 killed by the request itself. The run ends after the last session (exit 0; a goal run ends `stopped`) and removes
-`WRAP_UP`; `STOP` at the same time wins. A `WRAP_UP` file found when a run starts is left from an earlier run: it is
-removed (`Removed a WRAP_UP file left from an earlier run.`) and the run goes on. `status` shows a pending request
+`WRAP_UP`; `STOP` at the same time wins. A `WRAP_UP` file found when a run starts is named with its request time and
+left in place, and the run ends before its first step, as for `STOP` (see **Pause / stop**). `status` shows a pending request
 (`Wrap-up requested at 14:05 (within 30 min): the running sessions are wrapping up; the run ends after them.`), and
 the cockpit's Now card `wrap-up pending since 14:05`.
 By default the run keeps the computer awake until it really ends, including that session (see **Keep awake**). Waits without a session (idle poll, `PAUSE`, usage wait,
@@ -940,7 +949,7 @@ escalation link: escalation handover, team, session, phase, reason, question, se
 `meta` (`usage` per window: utilization 0–1, resets_at Unix s, status, seen; `usage_wait` of the current wait:
 until, window, utilization, cause; `backoff_until`, `backoff_minutes`; `running`: the session now running; `unconfigured`: per handover waiting for a
 team that is not set up and already escalated: team, sender, item, escalation, at), `runs.jsonl` (the run log), `sessions/<run-id>.jsonl` (full stream per session), `markers/<run-id>.jsonl`
-(hook markers), `tmp/<team>/` (session temp directories; never cleaned by the dispatcher), `session-settings.json`, `hook-config.json`, `lock`, `PAUSE`, `STOP`, `WRAP_UP` and `wrap-up-request.json` (a
+(hook markers), `tmp/<team>/` (session temp directories; never cleaned by the dispatcher), `session-settings.json`, `hook-config.json`, `lock`, `PAUSE`, `STOP` (removed by the run that ends on it), `WRAP_UP` and `wrap-up-request.json` (a
 wrap-up on demand and the texts the hooks deliver, removed at its end), `console.log` (copy of the console of every `run` / `once`), `goal.json` (the current or
 last goal run, for observability and `note`: path, hash, started, status, sessions and limits, slept_s, empty_continues,
 guidance_pending, given_text — the goal text the product team last received —, last_verdict, last_verdict_at, result, ended — local end time), `goal-report-<YYYYMMDD-HHMMSS>.md`.
@@ -977,8 +986,8 @@ phase, session, elapsed_s, until, grace_min, wrap_up_session, outcome, interrupt
 (team, handover, session, source `tool | stop`, tool_name, after_s), `owner_wrap_up_stop` (team, handover, phase,
 session, reason `grace | within | max_time`), `owner_wrap_up_resume` (team, handover, phase, session, reason,
 grace_min, wrap_up_session, outcome, interrupt_cause, duration_s), `owner_wrap_up_done` (sessions: team, handover,
-outcome, cause; duration_s), `owner_wrap_up_stale`,
-`pause`, `stop`, `clear`, `hooks_not_loaded`.
+outcome, cause; duration_s), `stop_signal_left` (files: name, time),
+`pause`, `stop` (consumed), `clear`, `hooks_not_loaded`.
 
 ## Hub contract used (read from `ho.py`, task 1.1)
 

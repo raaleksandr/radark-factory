@@ -295,8 +295,8 @@ def test_change_drained_at_the_start_of_the_loop(env):
 
 
 def test_stop_file_stops_the_keeper(env, fake_keeper):
-    (env.root / "run").mkdir(exist_ok=True)
-    (env.root / "run" / "STOP").write_text("")
+    with_task(env)  # STOP created during the run: one present at start ends the run before the keeper starts
+    env.set_claude([{"steps": [START, {"touch": str(env.root / "run" / "STOP")}], "result": {}}])
     assert run(env, "run", "--keep-awake", "on") == 0
     assert len(fake_keeper) == 1 and fake_keeper[0].started and fake_keeper[0].stopped
 

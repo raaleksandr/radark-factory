@@ -178,6 +178,7 @@ def test_stop_and_pause_files(env):
     (run / "STOP").write_text("")
     assert disp(env).loop() == 0
     assert env.claude_calls() == []
+    assert not (run / "STOP").exists()  # used up once obeyed (stop-signal-used-up-once-obeyed D1)
 
 
 def test_dry_run_starts_nothing(env, capsys):

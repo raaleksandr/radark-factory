@@ -685,14 +685,35 @@ class Dispatcher:
     def wrap_up_path(self) -> Path:
         return self.cfg.run_dir / WRAP_UP_FILE
 
-    def clear_stale_wrap_up(self) -> None:
-        """A `WRAP_UP` file found when a run starts is left from an earlier run: removed, not acted on (D1)."""
-        (self.cfg.run_dir / WRAP_UP_REQUEST).unlink(missing_ok=True)
-        path = self.wrap_up_path()
-        if path.exists():
-            path.unlink(missing_ok=True)
-            self.log.write("owner_wrap_up_stale")
-            self.out("Removed a WRAP_UP file left from an earlier run.")
+    def check_left_signals(self) -> bool:
+        """At start (stop-signal-used-up-once-obeyed D2): a `STOP` or `WRAP_UP` file present now is left from an
+        earlier run or meant for this one; it is named and left in place, and the run ends before its first step
+        (True). The internal `wrap-up-request.json` is removed as before."""
+        try:
+            (self.cfg.run_dir / WRAP_UP_REQUEST).unlink(missing_ok=True)
+        except OSError as exc:
+            self.problem(f"could not remove {WRAP_UP_REQUEST}: {exc}")
+        signals = left_signals(self.cfg.run_dir)
+        if not signals:
+            return False
+        for name, ts in signals:
+            self.out(left_signal_line(self.cfg.run_dir, name, ts, "Not starting;"))
+        self.log.write("stop_signal_left", files=[{"name": name, "time": local_iso(ts)} for name, ts in signals])
+        return True
+
+    def obey_stop(self) -> int:
+        """The run ends because of `STOP`: the file is used up (stop-signal-used-up-once-obeyed D1), the wrap-up files
+        are dropped (STOP wins over a wrap-up request, owner-wrap-up-on-demand D8), and the run's code returned."""
+        try:
+            (self.cfg.run_dir / "STOP").unlink(missing_ok=True)
+            consumed = True
+        except OSError as exc:
+            consumed = False
+            self.problem(f"could not remove STOP: {exc}")
+        self.log.write("stop", consumed=consumed)
+        self.out("STOP file found; removed it, exiting." if consumed else "STOP file found; exiting.")
+        self.drop_wrap_up_files()
+        return self.end_goal("stopped", "STOP file found") if self.goal else 0
 
     def drop_wrap_up_files(self) -> None:
         for name in (WRAP_UP_FILE, WRAP_UP_REQUEST):
@@ -2337,10 +2358,7 @@ class Dispatcher:
         if self._fatal is not None:
             return self._fatal
         if (self.cfg.run_dir / "STOP").exists():
-            self.log.write("stop")
-            self.out("STOP file found; exiting.")
-            self.drop_wrap_up_files()  # STOP wins over a wrap-up request (owner-wrap-up-on-demand D8)
-            return self.end_goal("stopped", "STOP file found") if self.goal else 0
+            return self.obey_stop()
         if self._wrap_req is not None:
             return self.owner_wrap_up_end()
         if self.goal and (limit := self.goal_limit()):
@@ -2460,10 +2478,7 @@ class Dispatcher:
         while True:
             self.slept()  # between sessions and after every wait: poll, PAUSE, usage wait, back-off
             if (self.cfg.run_dir / "STOP").exists():
-                self.log.write("stop")
-                self.out("STOP file found; exiting.")
-                self.drop_wrap_up_files()  # STOP wins over a wrap-up request (owner-wrap-up-on-demand D8)
-                return self.end_goal("stopped", "STOP file found") if self.goal else 0
+                return self.obey_stop()
             if self.owner_wrap_up() is not None:  # before each start (D2)
                 return self.owner_wrap_up_end()
             if self.goal and (limit := self.goal_limit()):
@@ -2672,13 +2687,50 @@ def wrap_up_command(cfg: config_mod.Config, within: float | None) -> int:
     return 0
 
 
+def left_signals(run_dir: Path) -> list[tuple[str, float]]:
+    """The stop signals present in a run directory, `STOP` first: (name, time) with the modification time of `STOP`
+    and the request time of `WRAP_UP` (stop-signal-used-up-once-obeyed D2)."""
+    found = []
+    try:
+        found.append(("STOP", (Path(run_dir) / "STOP").stat().st_mtime))
+    except OSError:
+        pass
+    if (req := read_wrap_up(Path(run_dir) / WRAP_UP_FILE)) is not None:
+        found.append((WRAP_UP_FILE, req["requested"]))
+    return found
+
+
+def day_time(ts: float) -> str:
+    return dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+
+
+def left_signal_line(run_dir: Path, name: str, ts: float, verdict: str) -> str:
+    """`STOP from 2026-11-27 22:09 found - left from an earlier run? Not starting; the file stays. Delete <path> to
+    run.` (D2; printable ASCII)."""
+    return (f"{name} from {day_time(ts)} found - left from an earlier run? {verdict} the file stays. "
+            f"Delete {Path(run_dir) / name} to run.")
+
+
+def stop_status(cfg: config_mod.Config) -> list[str]:
+    """The `status` lines of the stop signals (stop-signal-used-up-once-obeyed D4)."""
+    live = running_dispatcher(cfg.run_dir) is not None
+    lines = []
+    for name, ts in left_signals(cfg.run_dir):
+        if not live:
+            lines.append(f"A {name} file from {day_time(ts)} exists but no run is running; the next run will not "
+                         "start until you delete it.")
+        elif name == "STOP":
+            lines.append(f"STOP requested at {hhmm(ts)}: no new step starts; the run ends after the running sessions.")
+        elif (line := wrap_up_status(cfg)) is not None:
+            lines.append(line)
+    return lines
+
+
 def wrap_up_status(cfg: config_mod.Config) -> str | None:
-    """The `status` line of a pending wrap-up on demand (D9), or None."""
+    """The `status` line of a pending wrap-up on demand of a running run (D9), or None."""
     req = read_wrap_up(cfg.run_dir / WRAP_UP_FILE)
-    if req is None:
+    if req is None or running_dispatcher(cfg.run_dir) is None:
         return None
-    if running_dispatcher(cfg.run_dir) is None:
-        return "A WRAP_UP file exists but no run is running; the next run removes it."
     within = f" (within {req['within']:g} min)" if req["within"] else ""
     return (f"Wrap-up requested at {hhmm(req['requested'])}{within}: the running sessions are wrapping up; the run "
             "ends after them.")
@@ -3204,12 +3256,14 @@ def status(config_arg: str | None) -> int:
                   f"({holder.get('config') or 'configuration unknown'})")
         if not conflicts:
             print(f"Repository conflicts of {cfg.path}: none")
-        if (line := wrap_up_status(cfg)) is not None:
+        for line in stop_status(cfg):
             print(line)
     return 2 if error else 0
 
 
 def dry_run(d: Dispatcher) -> int:
+    for name, ts in left_signals(d.cfg.run_dir):  # stop-signal-used-up-once-obeyed D3: named, nothing changed
+        print(left_signal_line(d.cfg.run_dir, name, ts, "Would not start:"))
     if d.machine is not None:
         for line in machine_dry_run(d):
             print(line)
@@ -3669,13 +3723,15 @@ def main(argv=None) -> int:
                 d.problem(f"the radark-test-slot wrapper could not be written in {cfg.run_dir / 'bin'}: {exc}")
             d.log.write("dispatcher_start", once=once, pid=os.getpid(), goal=str(goal.path) if goal else None)
             d.recover()  # after the lock: the dispatcher that wrote the record is gone
-            d.clear_stale_wrap_up()  # owner-wrap-up-on-demand D1
-            if goal:
-                d.start_goal(goal)
-            d.start_budget()
-            d.start_until()
-            d.start_keep_awake()
-            code = d.loop(once=once)
+            if d.check_left_signals():  # stop-signal-used-up-once-obeyed D2: named, left in place, no step
+                code = 0
+            else:
+                if goal:
+                    d.start_goal(goal)
+                d.start_budget()
+                d.start_until()
+                d.start_keep_awake()
+                code = d.loop(once=once)
         finally:
             d.stop_keep_awake()
             m.close()

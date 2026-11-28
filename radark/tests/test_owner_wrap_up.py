@@ -169,19 +169,23 @@ def test_status_shows_a_pending_request(env, capsys):
             "them.") in out
     (run_dir(env) / "lock").unlink()
     assert cli(env, "status") == 0
-    assert "A WRAP_UP file exists but no run is running; the next run removes it." in capsys.readouterr().out
+    day = dt.datetime.fromtimestamp(hm.read_wrap_up(run_dir(env) / "WRAP_UP")["requested"]).strftime("%Y-%m-%d %H:%M")
+    assert (f"A WRAP_UP file from {day} exists but no run is running; the next run will not start until you delete "
+            "it.") in capsys.readouterr().out
 
 
-def test_stale_file_at_start_is_removed_and_the_run_goes_on(env, capsys):
+def test_stale_file_at_start_is_named_and_left(env, capsys):
     env.set_hub({})
     run_dir(env).mkdir(exist_ok=True)
     request(env)
     (run_dir(env) / "wrap-up-request.json").write_text("{}")
     assert cli(env, "once") == 0
     out = capsys.readouterr().out
-    assert "Removed a WRAP_UP file left from an earlier run." in out and "Nothing to do." in out
-    assert not (run_dir(env) / "WRAP_UP").exists() and not (run_dir(env) / "wrap-up-request.json").exists()
-    assert len(log_events(env, "owner_wrap_up_stale")) == 1 and not log_events(env, "owner_wrap_up_requested")
+    assert "WRAP_UP from " in out and "left from an earlier run? Not starting; the file stays." in out
+    assert "Nothing to do." not in out
+    assert (run_dir(env) / "WRAP_UP").exists() and not (run_dir(env) / "wrap-up-request.json").exists()
+    (left,) = log_events(env, "stop_signal_left")
+    assert [x["name"] for x in left["files"]] == ["WRAP_UP"] and not log_events(env, "owner_wrap_up_requested")
 
 
 # ---- detection while idle (task 1.3)
@@ -216,8 +220,8 @@ def test_stop_and_wrap_up_together_stop_wins(env):
     request(env)
     (run_dir(env) / "STOP").write_text("")
     assert d.loop() == 0
-    assert "STOP file found; exiting." in lines and not log_events(env, "owner_wrap_up_done")
-    assert not (run_dir(env) / "WRAP_UP").exists()
+    assert "STOP file found; removed it, exiting." in lines and not log_events(env, "owner_wrap_up_done")
+    assert not (run_dir(env) / "WRAP_UP").exists() and not (run_dir(env) / "STOP").exists()
 
 
 def test_goal_run_ends_stopped(env, monkeypatch):

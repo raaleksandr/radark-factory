@@ -353,7 +353,9 @@ Where to watch:
 - `radark status` (pipelines and limits on this computer), `radark escalations` (escalated and stalled items).
 
 To pause, create `.radark/PAUSE` (the running session finishes, no new one starts until you delete the file); to
-stop, create `.radark/STOP` (the run exits between sessions). To end a run soon without losing the running work,
+stop, create `.radark/STOP` (the run exits between sessions and removes the file, so a stop works once). A `STOP`
+or `WRAP_UP` file already there when a run starts is named with its time and left in place, and that run does not
+start: delete the file to run. To end a run soon without losing the running work,
 run `radark wrap-up` (add `--within 30` to stop sessions not reached within 30 minutes): every running session
 finishes the tool call it is in, saves its work and stops, and the run ends after them; a later run resumes the
 unfinished items. See "Pause / stop" under "Commands".

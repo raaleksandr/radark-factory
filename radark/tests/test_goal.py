@@ -403,6 +403,7 @@ def test_duration_limit_and_stop(env):
     d = goal_disp(env)
     (env.root / "run" / "STOP").write_text("")
     assert d.loop() == 0 and log_events(env, "goal_result")[-1]["status"] == "stopped"
+    assert not (env.root / "run" / "STOP").exists()
 
 
 def test_dry_run_prints_goal_check(env, capsys):
