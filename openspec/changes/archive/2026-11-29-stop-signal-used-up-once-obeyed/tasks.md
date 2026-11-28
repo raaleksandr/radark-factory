@@ -57,5 +57,5 @@ installed version, no writes to any real run directory or hub; tests in temporar
 - [x] 4.4 Full suite: `radark-test-slot python -m pytest radark/tests`; failing or flaky tests per hub `AGENTS.md`
       section 10, reported in the result
 - [x] 4.5 Commit locally (no push, tag, release or reinstall), citing HO-20261128-zqlv
-- [ ] 4.6 `ho done HO-20261128-zqlv -m "<WRAP_UP finding with code location, chosen start behaviour, change name,
+- [x] 4.6 `ho done HO-20261128-zqlv -m "<WRAP_UP finding with code location, chosen start behaviour, change name,
       commit IDs, test counts, failing/flaky tests>"` — the last step
