@@ -636,10 +636,11 @@ UNDONE_MAX_CHARS = 200
 
 
 def work_context(c: Candidate, undone: list[str] | None, goal_path: str | None = None, declined: bool = False,
-                 profile: Profile | None = None) -> str:
+                 profile: Profile | None = None, retry: bool = False) -> str:
     """The work context of a session resumed with an answer (owner answer or refusal, product-triage answer):
     handover, phase, what is undone, a pointer to the run's goal, and a line to continue the phase to its end
-    (answer-resume context D1-D4). `undone`: the unchecked lines of `tasks.md`, None when there is none."""
+    (answer-resume context D1-D4). `undone`: the unchecked lines of `tasks.md`, None when there is none.
+    `retry`: a denial retry, which answers no question (denial-with-allowed-way-retried-once D3)."""
     title = f' "{c.title}"' if c.title else ""
     lines = [f"You are working on handover {c.handover}{title} in the {c.phase} phase."]
     if undone:
@@ -653,7 +654,9 @@ def work_context(c: Candidate, undone: list[str] | None, goal_path: str | None =
     if goal_path:
         lines.append(f"Owner's goal for this run: `{goal_path}` (read it if you need the context; your handover "
                      "sets your task).")
-    if declined:
+    if retry:
+        last = f"Continue the {c.phase} phase of {c.handover} to its end."
+    elif declined:
         last = ("The refusal settles your question only; it is not the end of the work. Continue the rest of the "
                 f"{c.phase} phase of {c.handover} to its end without that part.")
     else:
@@ -666,6 +669,19 @@ def work_context(c: Candidate, undone: list[str] | None, goal_path: str | None =
 
 def _with_context(context: str) -> str:
     return "\n\n" + context if context else ""
+
+
+def denial_retry_message(denied: list[dict], context: str = "") -> str:
+    """The message that resumes a session once after denials whose hook reasons name the allowed way
+    (denial-with-allowed-way-retried-once D3). `denied`: `denial_entry` dicts with their `reason`; `context`: the
+    work context (`work_context`)."""
+    lines = ["Your session ended after a denied command; it is resumed once to retry it the allowed way."]
+    lines += [f"Denied: {d.get('tool')} `{d.get('input')}`" for d in denied]
+    lines += [f"Allowed way: {reason}" for reason in dict.fromkeys(str(d.get("reason") or "") for d in denied)
+              if reason]
+    lines.append("Do the denied step that way (if you already did it another way, go on), then continue the phase "
+                 "to its end.")
+    return "\n".join(lines) + _with_context(context)
 
 
 # ---- escalation to the owner (design E2, E4, E6)

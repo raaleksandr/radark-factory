@@ -725,22 +725,43 @@ escalation.
     - Temporary files: a `Write`/`Edit` under the system temp directory (`HARNESS_SYSTEM_TEMP` or `/tmp`) and a shell
       command naming such a path are **denied** with "Temporary files go to `<run_dir>/tmp/<team>/` (it is also
       `$TEMP`/`$TMP` in this session); write them there." Paths in the session temp directory and the repository are
-      never decided by this rule, also when they lie under the system temp directory.
+      never decided by this rule, also when they lie under the system temp directory. Text that only mentions such
+      a path is not checked: heredoc bodies (`<<EOF`, `<<-EOF`, `<<'EOF'`), PowerShell here-string bodies (`@' … '@`)
+      and the value of a `-m` / `--message` argument (e.g. a commit message). The heredoc's opening line and a
+      here-string's closing line are still checked, so `cat > /tmp/x <<'EOF'` stays denied; other mentions (e.g.
+      `echo "/tmp"`) are denied as before.
 
     Nothing that pushes, publishes, tags, deletes outside the repository and the temp directory or spends money
-    becomes allowed. Every decision is written to the session's markers (`guard`: decision, rule, tool, input). A
-    guard error lets the permission mode decide.
+    becomes allowed. Every decision is written to the session's markers (`guard`: decision, rule, tool, the tool
+    call's `tool_use_id` when it has one, input, reason). A guard error lets the permission mode decide.
   - *Denial rule.* Every session's system prompt ends with: "Denied commands: if the permission mode denies a
     command, do not stop. Do the same another allowed way: temporary files go to `<temp dir>`; to drop an edit, run
     `git restore -- <file>` naming the files, or re-write them; stop only processes you started, by their ID
     (`Stop-Process -Id <pid>`), or run servers as background tasks and stop them with the task tool. A hook message
     on a denial names the allowed way. If the phase cannot be completed without the denied command, end your final
     message with one line `BLOCKED: owner — denied: <command>; needed for: <why>; suggestion: <what you propose>`."
+  - *One retry for a denial with a named allowed way* (change denial-with-allowed-way-retried-once). A work session
+    that would be escalated only for permission denials — it ended normally, has no escalation or question marker,
+    and no `BLOCKED: owner` line other than the `denied: …` form — is resumed once instead, when **every** denial was
+    made by the guard hook (matched to its `guard` deny marker by tool call ID, else by tool and input), so each
+    reason names the allowed way. Not while the run is winding down (wrap-up, end time, `STOP`, Ctrl+C). The
+    message: "Your session ended after a denied command; it is resumed once to retry it the allowed way.", one
+    ``Denied: <tool> `<command>` `` line per denial, each distinct hook reason as `Allowed way: …`, "Do the denied
+    step that way (if you already did it another way, go on), then continue the phase to its end.", then the work
+    context of an answer resume (handover, phase, undone tasks, goal pointer). Console: `! app HO-1: permission
+    denial with a named allowed way (Bash); resuming the session once to retry it`; run log `denial_retry` (team,
+    handover, phase, session, denials with their reasons); the resumed session's end line carries the step
+    `denial retry`. No escalation is sent for the first end. The resumed session's end follows the usual rules
+    (no-progress count included); it is never retried again. The owner is asked — once — when the resumed session
+    ends on a denial again, when a denial has no hook decision (the permission mode's own denial, alone or next to
+    a hook denial), or when the session cannot be resumed.
   - *One clear question.* A work session that ends on a denial and is escalated (it did not complete its phase)
     sends exactly one escalation handover, in every work phase: the reason keeps `permission denied: <tool>`, the
-    body has a `## Denied` section (one line `- <tool>: <command or input, up to 200 characters>` per denial), and
-    the question is the session's last `BLOCKED: owner — …` text, or else "The permission mode denied <tool>
-    `<input>` … and the session ended without completing the <phase> phase. How should the team go on?".
+    body has a `## Denied` section (one line `- <tool>: <command or input, up to 200 characters>` per denial, of
+    both sessions after a retry), and the question is the session's last `BLOCKED: owner — …` text, or else "The
+    permission mode denied <tool> `<input>` … and the session ended without completing the <phase> phase. How
+    should the team go on?" (after a retry with "The session was resumed once to retry the allowed way and was
+    denied again." before the last sentence).
   - Do not keep uncommitted manual work in a team repository while a pipeline runs: an allowed `git restore` of a
     named file (like the edit tool) would discard it.
 - **Outcome:** `interrupted` (see below) > `usage_limit` > `waiting_for_owner` (escalation or a permission denial) >
@@ -981,7 +1002,8 @@ duration_s), `suspend` (start, end in Unix s, seconds, during: team,
 handover, phase of the running session or null), `interrupted` (team, handover, phase, session, cause
 `dispatcher_stopped`, resumed), `stale_index_lock` (path), `auto_answer`, `question`, `nudge`, `escalation`, `denial`,
 `denial_not_escalated` (team, handover, phase, session, denials: tool, input shortened to 200 characters, phase,
-session, at), `triage` (verdict, consult_session), `team_decision_sent` (team, handover, triage_team, notice),
+session, at), `denial_retry` (team, handover, phase, session, denials as for `denial_not_escalated` plus each
+hook `reason`), `triage` (verdict, consult_session), `team_decision_sent` (team, handover, triage_team, notice),
 `team_decision_send_failed` (team, handover, triage_team, error), `limit_check_start` (team, check_team, handover, session, elapsed_s,
 checks_used), `limit_check` (team, check_team, handover, session, check_session, outcome, verdict
 `progressing | hung` or null, reason, extension_min, duration_s, ignored, stream), `propose_without_change` (team, handover, outcome, session), `no_progress`, `stalled`, `escalation_sent` (escalation handover ID),

@@ -33,7 +33,7 @@ from .awake import FORMS as KEEP_AWAKE_FORMS, KeepAwake, Keeper, cover_end_time,
 from .clock import Sleep, SleepWatch, awake, parse_until
 from .hub import Hub, HoError, check_ho, hub_lock_message
 from .runner import (END_TIME, OWNER_HARD, OWNER_STOP, OWNER_WRAP_UP, STOP, WRAP_UP, Runner, SessionResult,
-                     kill_pid_tree, read_markers)
+                     kill_pid_tree, read_markers, session_temp_dir)
 from .state import GoalRun, RunLog, State, now_ts, read_goal, write_json_atomic
 from .workflow import branch_heads, commits_outside, git_out, new_commits  # noqa: F401 (moved; kept importable)
 
@@ -1110,13 +1110,13 @@ class Dispatcher:
                                   phase, hid, since=since, title=cand.title, step="owner answer")
         return self.finish(cand, rec, result, since)
 
-    def answer_context(self, cand: sel.Candidate, declined: bool = False) -> str:
+    def answer_context(self, cand: sel.Candidate, declined: bool = False, retry: bool = False) -> str:
         """The work context of a session resumed with an answer: the undone tasks read now from the item's
         artefact, the goal file's path in a goal run (answer-resume context D6)."""
         profile = self.profile(cand.team)
         undone = profile.checks.undone(self.cfg.team(cand.team).repo, cand.change)
         goal_path = str(self.goal.path) if self.goal else None
-        return prompts.work_context(cand, undone, goal_path, declined, profile)
+        return prompts.work_context(cand, undone, goal_path, declined, profile, retry=retry)
 
     def answer_candidate(self, hid: str, team: str, phase: str, rec: dict) -> sel.Candidate:
         try:
@@ -1132,7 +1132,10 @@ class Dispatcher:
 
     # ---- after a session (spec: Session outcome, Archive gate)
 
-    def after_session(self, cand: sel.Candidate, rec: dict, r: SessionResult, since: str | None = None) -> None:
+    def after_session(self, cand: sel.Candidate, rec: dict, r: SessionResult, since: str | None = None,
+                      retried_from: SessionResult | None = None) -> None:
+        """`retried_from`: the session whose denials this resumed session retried; no second retry then, and an
+        escalation lists both sessions' denials (denial-with-allowed-way-retried-once D4, D5)."""
         hid, team = cand.handover, cand.team
         blocked = None
         if cand.phase in ("apply", "act") and r.outcome not in ("interrupted", "usage_limit"):  # no-loop N3
@@ -1149,17 +1152,11 @@ class Dispatcher:
         if r.unescalated_denials:  # decided in session() (escalate-denial D1, finished-outcome-after-denial D2)
             self.denial_not_escalated(cand, rec, r)
         if r.outcome == "waiting_for_owner":
-            questions = [m.get("question") for m in r.markers_of("escalation")]
-            reasons = [f"blocked on the owner: {blocked}"] if blocked else []
-            reasons += [f"asked: {json.dumps(q, ensure_ascii=False)[:300]}" for q in questions]
-            reasons += [f"permission denied: {d.get('tool_name')}" for d in r.denials]
-            question = questions[0] if len(questions) == 1 else (questions or None)
-            denied = [denial_entry(d, cand.phase, r.session_id) for d in r.denials]
-            if denied and not questions:  # one clear question for a denial, in every work phase (fewer-owner-waits D8)
-                said = blocked or prompts.parse_blocked(r.result_text) or prompts.parse_blocked(r.assistant_text)
-                question = said or denial_question(denied, cand.phase)
-            self.escalate(hid, team, "; ".join(reasons) or "waiting for the owner", session=r.session_id,
-                          phase=cand.phase, question=question, result_tail=tail(r), denied=denied)
+            retry = self.retryable_denials(cand, r, blocked) if retried_from is None else None
+            if retry:
+                self.denial_retry(cand, rec, r, retry, blocked, since)
+            else:
+                self.escalate_wait(cand, r, blocked, retried_from)
             return
         if r.outcome == "usage_limit" or self.state.blocked(hid):
             return
@@ -1211,6 +1208,67 @@ class Dispatcher:
             if rec["no_progress"] >= self.cfg.no_progress_limit:
                 self.escalate(hid, team, f"stalled: {rec['no_progress']} sessions without progress", stalled=True,
                               session=r.session_id, phase=cand.phase, result_tail=tail(r))
+
+    def escalate_wait(self, cand: sel.Candidate, r: SessionResult, blocked: str | None,
+                      retried_from: SessionResult | None = None) -> None:
+        """Escalate a session that waits for the owner; after a denial retry, with the first session's denials too
+        (denial-with-allowed-way-retried-once D5)."""
+        questions = [m.get("question") for m in r.markers_of("escalation")]
+        reasons = [f"blocked on the owner: {blocked}"] if blocked else []
+        reasons += [f"asked: {json.dumps(q, ensure_ascii=False)[:300]}" for q in questions]
+        reasons += [f"permission denied: {d.get('tool_name')}" for d in r.denials]
+        question = questions[0] if len(questions) == 1 else (questions or None)
+        denied = [denial_entry(d, cand.phase, r.session_id) for d in r.denials]
+        if retried_from is not None:
+            denied = [denial_entry(d, cand.phase, retried_from.session_id) for d in retried_from.denials] + denied
+        if denied and not questions:  # one clear question for a denial, in every work phase (fewer-owner-waits D8)
+            said = blocked or prompts.parse_blocked(r.result_text) or prompts.parse_blocked(r.assistant_text)
+            question = said or denial_question(denied, cand.phase, retried=retried_from is not None and bool(r.denials))
+        self.escalate(cand.handover, cand.team, "; ".join(reasons) or "waiting for the owner", session=r.session_id,
+                      phase=cand.phase, question=question, result_tail=tail(r), denied=denied)
+
+    # ---- one retry of a denial with a named allowed way (denial-with-allowed-way-retried-once)
+
+    def retryable_denials(self, cand: sel.Candidate, r: SessionResult, blocked: str | None) -> list[dict] | None:
+        """The session's denials with the hook's reasons when its end is retried instead of escalated (D1), else
+        None."""
+        if cand.phase not in PHASE_SIGNALS or not denial_only(r) or not normal_end(r):
+            return None
+        said = blocked or prompts.parse_blocked(r.result_text) or prompts.parse_blocked(r.assistant_text)
+        if said and not said.lower().startswith("denied:"):  # another owner question: money, a decision
+            return None
+        if self._wrap_req is not None or self.ending(False) is not None:  # the run is being wound down
+            return None
+        fallback = prompts.denial_rule(str(session_temp_dir(self.cfg, cand.team)))
+        return hook_denials(r, fallback)
+
+    def denial_retry(self, cand: sel.Candidate, rec: dict, r: SessionResult, denials: list[dict],
+                     blocked: str | None, since: str | None) -> None:
+        """Resume the session once to retry the denied steps the allowed way; its end is handled as any other
+        (D3, D4). A failed resume escalates the first end."""
+        entries = [{**denial_entry(d, cand.phase, r.session_id), "reason": d["reason"]} for d in denials]
+        self.log.write("denial_retry", team=cand.team, handover=cand.handover, phase=cand.phase,
+                       session=r.session_id, denials=entries)
+        tools = ", ".join(dict.fromkeys(str(e["tool"]) for e in entries))
+        noun = "denial" if len(entries) == 1 else "denials"
+        self.problem(f"{cand.team} {cand.handover}: permission {noun} with a named allowed way ({tools}); "
+                     "resuming the session once to retry it")
+        since = since or r.started
+        message = prompts.denial_retry_message(entries, self.answer_context(cand, retry=True)) + self.parallel_note()
+        result = self.session(cand.team, message, cand.phase, cand.handover, resume=r.session_id, since=since,
+                              title=cand.title or rec.get("title"), step="denial retry")
+        if result is None or resume_failed(result):
+            self.out(f"    session {r.session_id} could not be resumed; asking the owner")
+            self.escalate_wait(cand, r, blocked)
+            return
+        if result.outcome == "question" and self._wrap_req is not None:  # as finish() does
+            self.owner_interrupted(rec, result)
+        while result.outcome == "question" and self.cfg.triage:
+            resumed = self.triage(cand, result, since)
+            if resumed is None:
+                break
+            result = resumed
+        self.after_session(cand, rec, result, since, retried_from=r)
 
     def session_change(self, team: str, handover: str, r: SessionResult) -> str | None:
         """The artefact a propose session named or created (the profile's check, workflow-profiles D5)."""
@@ -3157,11 +3215,39 @@ def denial_entry(d, phase: str, session: str) -> dict:
             "at": now_ts()}
 
 
-def denial_question(denied: list[dict], phase: str) -> str:
-    """The owner's question for denials without a `BLOCKED: owner` line (fewer-owner-waits D8)."""
+def denial_question(denied: list[dict], phase: str, retried: bool = False) -> str:
+    """The owner's question for denials without a `BLOCKED: owner` line (fewer-owner-waits D8); `retried`: the
+    session was resumed once to retry the allowed way (denial-with-allowed-way-retried-once D5)."""
     names = ", ".join(f"{d.get('tool')} `{d.get('input')}`" for d in denied)
-    return (f"The permission mode denied {names} and the session ended without completing the {phase} phase. "
-            "How should the team go on?")
+    again = (" The session was resumed once to retry the allowed way and was denied again." if retried else "")
+    return (f"The permission mode denied {names} and the session ended without completing the {phase} phase."
+            f"{again} How should the team go on?")
+
+
+def denial_input(d: dict) -> str:
+    """A denial's input as the guard hook records it: the command or file path, first 200 characters."""
+    tool_input = d.get("tool_input") if isinstance(d.get("tool_input"), dict) else {}
+    return str(tool_input.get("command") or tool_input.get("file_path") or "")[:200]
+
+
+def hook_denials(r: SessionResult, fallback: str) -> list[dict] | None:
+    """Each permission denial of the session with the reason of the guard hook's deny that made it, matched by tool
+    call ID, else by tool and shortened input; None when any denial has no hook deny (no named allowed way).
+    `fallback`: the reason of a marker that carries none (written by an older hook)
+    (denial-with-allowed-way-retried-once D2)."""
+    guards = [m for m in r.markers if m.get("event") == "guard" and m.get("decision") == "deny"]
+    found = []
+    for d in r.denials:
+        if not isinstance(d, dict):
+            return None
+        tid = d.get("tool_use_id")
+        m = next((m for m in guards if (m.get("tool_use_id") == tid if tid and m.get("tool_use_id") else
+                                        m.get("tool") == d.get("tool_name") and m.get("input") == denial_input(d))),
+                 None)
+        if m is None:
+            return None
+        found.append({**d, "reason": m.get("reason") or fallback})
+    return found or None
 
 
 def resume_failed(r: SessionResult) -> bool:

@@ -5,7 +5,7 @@ import json
 import pytest
 
 from radark import prompts
-from radark.__main__ import Dispatcher, goal_report
+from radark.__main__ import Dispatcher, denial_question, goal_report, hook_denials
 from radark.runner import SessionResult
 from radark.select import Candidate
 from radark.state import GoalRun
@@ -317,3 +317,151 @@ def test_goal_report_without_denials(env):
     assert d.loop() == 6
     assert log_events(env, "goal_result")[0]["unescalated_denials"] == []
     assert "Permission denials not escalated" not in goal_report(d.goal, "product")
+
+
+# ---- one retry of a denial with a named allowed way (change denial-with-allowed-way-retried-once)
+
+SYS_TMP = "/" + "tmp"
+TEMP_CMD = f"sed -n 1,20p notes.md > {SYS_TMP}/n.md"
+TEMP_DENIAL = {"tool_name": "Bash", "tool_use_id": "toolu_1", "tool_input": {"command": TEMP_CMD}}
+MODE_DENIAL = {"tool_name": "Bash", "tool_use_id": "toolu_9", "tool_input": {"command": "git push"}}
+
+
+def guard_step(command=TEMP_CMD, tid="toolu_1"):
+    """A real PreToolUse call: the guard hook denies it and writes its marker."""
+    return {"hook": "PreToolUse", "input": {"tool_name": "Bash", "tool_use_id": tid,
+                                            "tool_input": {"command": command}}}
+
+
+def retry_item(env, lines=None):
+    d = apply_item(env, (), lines)
+    data = json.loads(env.ho_data.read_text())
+    data[f"show:{A}"]["from"] = "product"  # for the fake `ho done`
+    env.set_hub(data)
+    tasks = env.root / "repos" / "app" / "openspec" / "changes" / "add-x" / "tasks.md"
+    tasks.parent.mkdir(parents=True, exist_ok=True)
+    tasks.write_text("# Tasks\n\n- [x] 1.1 Read the notes\n- [ ] 1.2 Write the summary\n", encoding="utf-8")
+    return d
+
+
+def denied_by_guard(*steps, result="Could not write the notes.", denials=(TEMP_DENIAL,)):
+    return denied(guard_step(), *steps, result=result, denials=denials)
+
+
+RESUMED_DONE = {"steps": [START, {"ho": ["done", A, "-m", "Finished."]}], "result": {"result": "Done."}}
+
+
+def test_hook_denial_is_retried_once_and_not_escalated(env, monkeypatch):
+    monkeypatch.setattr("radark.__main__.utf8_console", lambda: True)
+    lines = []
+    d = retry_item(env, lines)
+    env.set_claude([denied_by_guard(), RESUMED_DONE])
+    d.loop(once=True)
+    first, second = env.claude_calls()
+    session = first["argv"][first["argv"].index("--session-id") + 1]
+    assert second["argv"][second["argv"].index("--resume") + 1] == session
+    message = prompt_of(second)
+    assert message.startswith("Your session ended after a denied command; it is resumed once")
+    assert f"Denied: Bash `{TEMP_CMD}`" in message
+    temp = str(env.root / "run" / "tmp" / "app")
+    assert f"Allowed way: Temporary files go to `{temp}`" in message
+    assert f"handover {A}" in message and "apply phase" in message and "- [ ] 1.2 Write the summary" in message
+    assert "The answer resolves" not in message and f"Continue the apply phase of {A} to its end." in message
+    assert new_calls(env) == [] and not d.state.blocked(A)
+    assert [x[9:] for x in lines if "named allowed way" in x] == [
+        f"app {A}: permission denial with a named allowed way (Bash); resuming the session once to retry it"]
+    [event] = log_events(env, "denial_retry")
+    assert (event["team"], event["handover"], event["phase"], event["session"]) == ("app", A, "apply", session)
+    [x] = event["denials"]
+    assert (x["tool"], x["input"]) == ("Bash", TEMP_CMD) and x["reason"].startswith("Temporary files go to")
+    assert [x for x in end_lines(lines) if "denial retry" in x]
+    rec = d.state.get(A)
+    assert len(rec["sessions"]) == 2 and rec["no_progress"] == 0 and rec["phase"] == "done"
+
+
+def test_retried_session_denied_again_escalates_once(env):
+    d = retry_item(env)
+    second = f"cp notes.md {SYS_TMP}/m.md"
+    again = denied(guard_step(second, "toolu_2"), result="Still could not write.",
+                   denials=[{"tool_name": "Bash", "tool_use_id": "toolu_2", "tool_input": {"command": second}}])
+    env.set_claude([denied_by_guard(), again, RESUMED_DONE])
+    d.loop(once=True)
+    assert len(env.claude_calls()) == 2  # no third session
+    [call] = new_calls(env)
+    assert f"- Bash: `{TEMP_CMD}`" in call["stdin"] and f"- Bash: `{second}`" in call["stdin"]
+    assert "resumed once to retry the allowed way and was denied again" in call["stdin"]
+    assert d.state.blocked(A) and "permission denied: Bash" in d.state.get(A)["reason"]
+    assert len(log_events(env, "denial_retry")) == 1
+
+
+@pytest.mark.parametrize("case", ["mode", "mixed", "marker", "blocked"])
+def test_no_retry_without_a_named_allowed_way(env, case):
+    d = retry_item(env)
+    risky = {"hook": "PreToolUse", "input": {"tool_name": "AskUserQuestion",
+                                             "tool_input": {"questions": [{"question": "Push to the remote?"}]}}}
+    scenario = {
+        "mode": denied(result="Could not push.", denials=[MODE_DENIAL]),
+        "mixed": denied_by_guard(result="Could not push.", denials=[TEMP_DENIAL, MODE_DENIAL]),
+        "marker": denied_by_guard(risky),
+        "blocked": denied_by_guard(result="Stopped.\nBLOCKED: owner — go-ahead for a paid benchmark"),
+    }[case]
+    env.set_claude([scenario, RESUMED_DONE])
+    d.loop(once=True)
+    assert len(env.claude_calls()) == 1 and log_events(env, "denial_retry") == []
+    assert len(new_calls(env)) == 1 and d.state.blocked(A)
+
+
+def test_denied_blocked_line_does_not_prevent_the_retry(env):
+    d = retry_item(env)
+    line = f"BLOCKED: owner — denied: {TEMP_CMD}; needed for: notes; suggestion: allow it"
+    env.set_claude([denied_by_guard(result="Stopped.\n" + line), RESUMED_DONE])
+    d.loop(once=True)
+    assert len(env.claude_calls()) == 2 and new_calls(env) == [] and not d.state.blocked(A)
+
+
+def test_failed_retry_resume_escalates_once(env):
+    d = retry_item(env)
+    env.set_claude([denied_by_guard(), {"steps": [START], "result": None, "exit": 1}, RESUMED_DONE])
+    d.loop(once=True)
+    assert len(env.claude_calls()) == 2  # no fresh session for the retry
+    [call] = new_calls(env)
+    assert f"- Bash: `{TEMP_CMD}`" in call["stdin"] and "denied again" not in call["stdin"]
+    assert d.state.blocked(A)
+
+
+def test_retry_without_progress_counts(env):
+    d = retry_item(env)
+    env.set_claude([denied_by_guard(), {"steps": [START], "result": {"result": "Nothing more to do."}}])
+    d.loop(once=True)
+    rec = d.state.get(A)
+    assert new_calls(env) == [] and not d.state.blocked(A)
+    assert rec["no_progress"] == 1 and len(rec["sessions"]) == 2
+
+
+GUARD_MARK = {"event": "guard", "decision": "deny", "rule": "temp", "tool": "Bash", "tool_use_id": "toolu_1",
+              "input": TEMP_CMD, "reason": "Temporary files go to `x`."}
+
+
+def with_marks(denials, markers):
+    return result(denials=list(denials), markers=list(markers))
+
+
+def test_hook_denials_match_by_id_input_and_mixed():
+    [found] = hook_denials(with_marks([TEMP_DENIAL], [GUARD_MARK]), "fallback")
+    assert found["reason"] == "Temporary files go to `x`." and found["tool_use_id"] == "toolu_1"
+    assert hook_denials(with_marks([TEMP_DENIAL], [{**GUARD_MARK, "tool_use_id": "toolu_7"}]), "fallback") is None
+    old = {k: v for k, v in GUARD_MARK.items() if k not in ("tool_use_id", "reason")}  # an older hook's marker
+    [found] = hook_denials(with_marks([TEMP_DENIAL], [old]), "fallback")
+    assert found["reason"] == "fallback"
+    assert hook_denials(with_marks([{**TEMP_DENIAL, "tool_input": {"command": "cp a b"}}], [old]), "x") is None
+    assert hook_denials(with_marks([TEMP_DENIAL, MODE_DENIAL], [GUARD_MARK]), "fallback") is None
+    assert hook_denials(with_marks([TEMP_DENIAL], [{**GUARD_MARK, "decision": "allow"}]), "fallback") is None
+    assert hook_denials(with_marks([], [GUARD_MARK]), "fallback") is None
+
+
+def test_denial_question_after_a_retry():
+    denied_ = [{"tool": "Bash", "input": "cp a b"}]
+    assert "resumed once" not in denial_question(denied_, "apply")
+    text = denial_question(denied_, "apply", retried=True)
+    assert "Bash `cp a b`" in text and "resumed once to retry the allowed way and was denied again." in text
+    assert text.endswith("How should the team go on?")

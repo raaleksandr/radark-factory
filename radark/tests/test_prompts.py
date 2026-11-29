@@ -380,3 +380,24 @@ def test_work_context_block():
     verdict = {"verdict": "product", "answer": "a", "reason": "r"}
     assert prompts.resume_message(verdict, {"q": 1}, "default", text).endswith("continue.\n\n" + text)
     assert prompts.owner_resume_message(link, "respond", "yes").endswith("decision and continue.")
+
+
+def test_denial_retry_message():
+    c = cand("apply", change="retry-button", title="Show the retry button")
+    context = prompts.work_context(c, ["- [ ] 2.1 Add the button"], retry=True)
+    assert "answer resolves" not in context and "refusal" not in context
+    assert "Continue the apply phase of HO-20261016-ab12 to its end." in context
+    reason = "Temporary files go to `<run_dir>/tmp/app` (it is also `$TEMP`/`$TMP` in this session); write them there."
+    denied = [{"tool": "Bash", "input": "sed -n 1,20p notes.md > /tmp/n.md", "reason": reason},
+              {"tool": "Bash", "input": "cp a /tmp/b", "reason": reason},
+              {"tool": "Bash", "input": "git checkout -- .", "reason": "Discard named files only."}]
+    text = prompts.denial_retry_message(denied, context)
+    lines = text.splitlines()
+    assert lines[0] == "Your session ended after a denied command; it is resumed once to retry it the allowed way."
+    assert lines[1:4] == ["Denied: Bash `sed -n 1,20p notes.md > /tmp/n.md`", "Denied: Bash `cp a /tmp/b`",
+                          "Denied: Bash `git checkout -- .`"]
+    assert lines[4:6] == [f"Allowed way: {reason}", "Allowed way: Discard named files only."]
+    assert lines[6] == ("Do the denied step that way (if you already did it another way, go on), then continue the "
+                        "phase to its end.")
+    assert text.endswith("\n\n" + context) and "- [ ] 2.1 Add the button" in text
+    assert prompts.denial_retry_message(denied[:1]).endswith("phase to its end.")

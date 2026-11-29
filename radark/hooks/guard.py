@@ -90,6 +90,43 @@ def system_temps(env: dict) -> list[str]:
     return list(dict.fromkeys(keep + ["/tmp"]))
 
 
+# ---- text that only mentions a path (denial-with-allowed-way-retried-once D7)
+
+HEREDOC_OPEN = re.compile(r"(?<!<)<<(-?)[ \t]*(['\"]?)([A-Za-z_][\w-]*)\2")
+HERESTRING_OPEN = re.compile(r"@(['\"])[ \t]*$")
+MESSAGE_ARG = re.compile(r"""(?:(?<=\s)|^)(?:-m|--message)(?:=|[ \t]+)("(?:[^"\\]|\\.)*"|'[^']*'|[^\s;&|]+)""")
+
+
+def strip_text(command: str) -> str:
+    """The command without heredoc bodies, PowerShell here-string bodies and the value of a `-m` / `--message`
+    argument: text there names no path the command writes. Opening and closing lines stay, so a redirect on them is
+    still checked."""
+    kept: list[str] = []
+    lines = command.split("\n")
+    i = 0
+    while i < len(lines):
+        line = lines[i].rstrip("\r")
+        kept.append(line)
+        i += 1
+        words = [(m.group(1), m.group(3)) for m in HEREDOC_OPEN.finditer(line)]
+        for dash, word in words:  # several bodies follow one another, in the order of their openers
+            while i < len(lines):
+                body = lines[i].rstrip("\r")
+                i += 1
+                if body.strip() == word:  # stripped: an unmatched body would hide the rest of the command
+                    break
+        opener = None if words else HERESTRING_OPEN.search(line)
+        if opener:
+            close = opener.group(1) + "@"
+            while i < len(lines):
+                body = lines[i].rstrip("\r")
+                i += 1
+                if body.startswith(close):
+                    kept.append(body[len(close):])  # e.g. `'@ | Set-Content <path>` is still checked
+                    break
+    return MESSAGE_ARG.sub(" ", "\n".join(kept))
+
+
 # ---- rules
 
 def temp_rule(tool: str, tool_input: dict, cwd: str, env: dict) -> tuple[str, str] | None:
@@ -114,7 +151,7 @@ def temp_rule(tool: str, tool_input: dict, cwd: str, env: dict) -> tuple[str, st
     command = tool_input.get("command")
     if not isinstance(command, str):
         return None
-    text = _norm(command)
+    text = _norm(strip_text(command))
     repo = env.get("HARNESS_REPO") or ""
     owned = sorted({x for x in (session_temp, _msys(session_temp), repo, _msys(repo)) if x}, key=len, reverse=True)
     for own in owned:  # the session temp dir and the repository may lie under the system temp dir
@@ -395,8 +432,9 @@ def main() -> None:
         return
     decision, reason, rule = found
     tool_input = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
-    hc.write_marker(e, "guard", decision=decision, rule=rule, tool=data.get("tool_name"),
-                    input=str(tool_input.get("command") or tool_input.get("file_path") or "")[:200])
+    ids = {"tool_use_id": data["tool_use_id"]} if data.get("tool_use_id") else {}  # matched to denials (D2)
+    hc.write_marker(e, "guard", decision=decision, rule=rule, tool=data.get("tool_name"), **ids,
+                    input=str(tool_input.get("command") or tool_input.get("file_path") or "")[:200], reason=reason)
     hc.emit(hc.pre_tool_decision(decision, reason))
 
 

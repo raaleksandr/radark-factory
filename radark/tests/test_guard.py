@@ -238,3 +238,46 @@ def test_script_survives_unparsable_input(setup):
     p = subprocess.run([sys.executable, str(HOOKS / "guard.py")], input=b"not json", capture_output=True,
                        env={**os.environ, **setup["env"]}, timeout=60)
     assert p.returncode == 0 and p.stdout == b""
+
+
+# ---- text that only mentions a temp path (change denial-with-allowed-way-retried-once, task 1.2)
+
+def test_heredoc_body_mentioning_slash_tmp_is_not_decided(setup):
+    note = setup["temp"] / "note.md"
+    assert decide(setup, shell(f"cat > {note} <<'EOF'\nthe earlier write to /tmp was denied\nEOF")) is None
+    assert decide(setup, shell(f"cat > {note} <<-EOF\n\tsee /tmp/x\n\tEOF")) is None
+    assert decide(setup, shell(f'cat > {note} << "END"\n/tmp\nEND')) is None
+
+
+def test_message_argument_mentioning_slash_tmp_is_not_decided(setup):
+    assert decide(setup, shell('git commit -m "note: no /tmp scratch files"')) is None
+    assert decide(setup, shell("git commit --message='no /tmp files'")) is None
+    assert decide(setup, shell("ho comment HO-1 -m /tmp/x")) is None
+    assert decide(setup, shell("git commit -m \"$(cat <<'EOF'\nfix: no /tmp files\nEOF\n)\"")) is None
+
+
+def test_powershell_here_string_body_is_not_decided(setup):
+    note = setup["temp"] / "note.md"
+    assert decide(setup, shell(f"@'\nthe write to /tmp was denied\n'@ | Set-Content {note}", "PowerShell")) is None
+
+
+@pytest.mark.parametrize("command", [
+    "cat > /tmp/note.md <<'EOF'\nx\nEOF",
+    "cat <<'EOF' > /tmp/note.md\nx\nEOF",
+    "cat > x <<'EOF'\nx\nEOF\ncp x /tmp/y",
+    "git commit -m \"fix\" && cp a /tmp/b",
+    "@'\nx\n'@ | Set-Content /tmp/x",
+    "echo \"/tmp\"",
+])
+def test_temp_path_outside_text_is_still_denied(setup, command):
+    assert decide(setup, shell(command))[2] == "temp"
+
+
+def test_script_marker_carries_tool_use_id_and_reason(setup):
+    run_hook(setup, {**shell("echo x > /tmp/check.sh"), "tool_use_id": "toolu_1"})
+    run_hook(setup, shell("git checkout -- ."))
+    first, second = [json.loads(x) for x in
+                     (setup["run"] / "markers" / "run-1.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert (first["tool_use_id"], first["tool"], first["input"]) == ("toolu_1", "Bash", "echo x > /tmp/check.sh")
+    assert first["reason"] == guard.temp_reason(str(setup["temp"]))
+    assert "tool_use_id" not in second and second["reason"] == guard.DISCARD_REASON

@@ -22,6 +22,7 @@ Each call (argv, cwd, selected env) is appended to FAKE_CLAUDE_SCENARIOS + ".cal
 `auth status --json` is answered first, from FAKE_CLAUDE_AUTH (claude-login-state D7): `in` (default), `out`,
 `missing`, `garbage`, `sleep`; each such probe appends a line to FAKE_CLAUDE_SCENARIOS + ".auth" (not to ".calls")."""
 import json
+import re
 import os
 import subprocess
 import sys
@@ -103,6 +104,9 @@ def has_event(path, event, team):
 
 def run_hook(name, payload):
     for group in settings["hooks"].get(name, []):
+        matcher, tool = group.get("matcher"), payload.get("tool_name")
+        if matcher and tool and not re.fullmatch(matcher, tool):  # as Claude Code: only the tool's own hooks run
+            continue
         for h in group["hooks"]:
             p = subprocess.run([h["command"], *h["args"]], input=json.dumps(payload).encode(), capture_output=True)
             text = p.stdout.decode().strip()
