@@ -49,7 +49,7 @@ version, no writes to any real run directory or hub; tests run in temporary fold
       undone tasks, goal pointer, continue to the end), and the same for a triage answer; neutral examples only
 - [x] 5.2 Check the diff holds nothing private (no owner paths, pipeline or product names, hub or run excerpts);
       commit locally citing HO-20261129-c3sm
-- [ ] 5.3 `ho done HO-20261129-c3sm -m "..."` naming today's resume-path finding (proposal), what the new prompt
+- [x] 5.3 `ho done HO-20261129-c3sm -m "..."` naming today's resume-path finding (proposal), what the new prompt
       contains, the change name, the commits and the test counts; then `ho sync`
 
 ## Workflow follow-up
