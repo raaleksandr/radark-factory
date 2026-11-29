@@ -416,3 +416,82 @@ def test_failed_notice_is_logged_and_the_session_still_resumed(env):
     assert failed["handover"] == A and "hub unwritable" in failed["error"]
     assert any("! could not send the team-decision handover" in x for x in lines)
     assert not d.state.blocked(A)
+
+
+# ---- work context of an answer resume (owner-answer-resume-carries-context)
+
+TASKS = "# Tasks\n\n- [x] 1.1 Measure the baseline\n- [ ] 2.1 Run the paid benchmark\n- [ ] 3.1 Report the result\n"
+
+
+def answered_apply(env, goal=False, tasks=TASKS, action="respond", message="yes, go ahead"):
+    d = blocked_apply(env)
+    if tasks is not None:
+        change = d.cfg.team("backend").repo / "openspec" / "changes" / "app-faster-resizing"
+        change.mkdir(parents=True, exist_ok=True)
+        (change / "tasks.md").write_text(tasks, encoding="utf-8")
+    d.loop(once=True)
+    owner(env, action, "HO-FAKE-0001", message)
+    env.set_claude([{"steps": [START], "result": {"result": "Continued."}}])
+    d = Dispatcher(env.cfg(), out=lambda *a: None)
+    path = env.root / "goal.md"
+    if goal:
+        from radark.state import GoalRun
+        path.write_text("Make image resizing faster.\n", encoding="utf-8")
+        d.goal = GoalRun(path, path.read_text(encoding="utf-8"), 40, 12)
+    d.loop(once=True)
+    call = env.claude_calls()[-1]
+    assert "--resume" in call["argv"]
+    return call["argv"][1], path
+
+
+def test_owner_answer_resume_carries_the_work_context(env):
+    msg, goal = answered_apply(env, goal=True)
+    assert "The owner answered" in msg and "yes, go ahead" in msg
+    assert f"handover {BLK} \"Faster image resizing\" in the apply phase" in msg
+    assert "- [ ] 2.1 Run the paid benchmark\n- [ ] 3.1 Report the result" in msg and "1.1 Measure" not in msg
+    assert f"Owner's goal for this run: `{goal}`" in msg
+    assert f"Continue the apply phase of {BLK} to its end" in msg and f"ho done {BLK}" in msg
+
+
+def test_owner_answer_resume_without_goal_has_no_goal_line(env):
+    msg, _ = answered_apply(env)
+    assert "- [ ] 2.1 Run the paid benchmark" in msg and "Owner's goal" not in msg
+    assert f"Continue the apply phase of {BLK} to its end" in msg
+
+
+def test_owner_answer_resume_without_tasks_asks_to_reread(env):
+    msg, _ = answered_apply(env, tasks=None)
+    assert f"Re-read the handover and its history (`ho show {BLK}`) and finish the phase." in msg
+
+
+def test_plain_profile_resume_asks_to_reread(env):
+    text = env.config_path.read_text(encoding="utf-8")
+    env.config_path.write_text(text.replace('id = "backend"\n', 'id = "backend"\nprofile = "plain"\n'),
+                               encoding="utf-8")
+    msg, _ = answered_apply(env)
+    assert "Still undone" not in msg and f"`ho show {BLK}`" in msg and "in the apply phase" in msg
+
+
+def test_owner_decline_resume_carries_the_work_context(env):
+    msg, _ = answered_apply(env, action="decline", message="no paid benchmark")
+    assert "The owner declined" in msg and "no paid benchmark" in msg and "- [ ] 3.1 Report the result" in msg
+    assert f"Continue the rest of the apply phase of {BLK} to its end without that part" in msg
+
+
+def test_fresh_fallback_carries_the_work_context(env):
+    escalated_by_question(env, inbox=False)
+    owner(env, "respond", "HO-FAKE-0001", "yes, push")
+    env.set_claude([{"steps": [START], "result": None, "exit": 1},
+                    {"steps": [START], "result": {"result": "Done."}}])
+    disp(env).loop(once=True)
+    fresh = env.claude_calls()[-1]["argv"][1]
+    assert "The owner answered" in fresh and f"handover {A}" in fresh and "in the propose phase" in fresh
+    assert f"Continue the propose phase of {A} to its end" in fresh
+    assert fresh.index("The owner answered") < fresh.index(f"Continue the propose phase of {A}")
+
+
+def test_triage_answer_resume_carries_the_work_context(env):
+    triage_with(env, NOTE)
+    msg = env.claude_calls()[2]["argv"][1]
+    assert "use the recommended cache option" in msg
+    assert f"handover {A}" in msg and f"Continue the propose phase of {A} to its end" in msg

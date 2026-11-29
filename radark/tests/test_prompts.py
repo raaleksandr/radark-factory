@@ -355,3 +355,28 @@ def test_end_time_wrap_up_text_is_unchanged():
 
 def test_owner_wrap_up_interrupt_label():
     assert prompts.INTERRUPT_LABELS["owner_wrap_up"].startswith("The owner asked the previous run to wrap up")
+
+
+def test_work_context_block():
+    c = cand("apply", change="retry-button", title="Show the retry button")
+    text = prompts.work_context(c, ["- [ ] 2.1 Add the button", "- [ ] 3.1 Test it"], "/runs/goal.md")
+    assert 'handover HO-20261016-ab12 "Show the retry button" in the apply phase' in text
+    assert "Still undone in tasks.md of the OpenSpec change `retry-button`:" in text
+    assert "- [ ] 2.1 Add the button\n- [ ] 3.1 Test it" in text
+    assert "Owner's goal for this run: `/runs/goal.md`" in text and "your handover sets your task" in text
+    assert "answer resolves your question only" in text and "Continue the apply phase of HO-20261016-ab12 to its end" in text
+    assert "ho done HO-20261016-ab12" in text  # the phase's closing
+    bare = prompts.work_context(c, None)
+    assert "Owner's goal" not in bare and "Re-read the handover and its history (`ho show HO-20261016-ab12`)" in bare
+    assert "Re-read" in prompts.work_context(c, [])  # every box checked, the phase still not reported
+    many = prompts.work_context(c, [f"- [ ] {i} " + "x" * 300 for i in range(20)])
+    assert many.count("- [ ] ") == 15 and "... and 5 more unchecked tasks in tasks.md" in many
+    assert all(len(line) <= 200 for line in many.splitlines() if line.startswith("- [ ] "))
+    no = prompts.work_context(c, None, declined=True)
+    assert "refusal settles your question only" in no and "to its end without that part" in no
+    link = {"reason": "asked", "question": None}
+    assert prompts.owner_resume_message(link, "respond", "yes", text).endswith(text)
+    assert prompts.owner_fresh_note(link, "decline", "no", no).endswith(no)
+    verdict = {"verdict": "product", "answer": "a", "reason": "r"}
+    assert prompts.resume_message(verdict, {"q": 1}, "default", text).endswith("continue.\n\n" + text)
+    assert prompts.owner_resume_message(link, "respond", "yes").endswith("decision and continue.")

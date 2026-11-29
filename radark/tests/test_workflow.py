@@ -438,3 +438,17 @@ def test_dry_run_lists_a_user_defined_profile(env, capsys):
     assert main(["--config", str(env.config_path), "dry-run"]) == 0
     out = capsys.readouterr().out
     assert "user-defined: spec-kit" in out and re.search(r"^  app +technical spec-kit  ", out, re.M)
+
+
+# ---- undone tasks for an answer resume (owner-answer-resume-carries-context D2)
+
+def test_undone_lists_unchecked_boxes(tmp_path):
+    checks = workflow.DirChecks("openspec/changes/{name}")
+    d = tmp_path / "openspec" / "changes" / "add-x"
+    d.mkdir(parents=True)
+    (d / "tasks.md").write_text("# Tasks\n\n- [x] 1.1 done\n- [ ] 2.1 open\n  - [ x] 2.2 done with spaces\n"
+                                "* [X] 2.3 done upper\n- [~] 3.1 partly\n- [] 3.2 empty box\nnotes\n",
+                                encoding="utf-8")
+    assert checks.undone(tmp_path, "add-x") == ["- [ ] 2.1 open", "- [~] 3.1 partly", "- [] 3.2 empty box"]
+    assert checks.undone(tmp_path, "missing") is None and checks.undone(tmp_path, None) is None
+    assert workflow.PlainChecks().undone(tmp_path, "add-x") is None

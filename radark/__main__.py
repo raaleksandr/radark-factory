@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import dataclasses
 import datetime as dt
 import hashlib
 import json
@@ -1095,17 +1096,27 @@ class Dispatcher:
         # progress counts from the escalated session's first start: its hub activity (e.g. `ho ack`) counts (design E8)
         since = min((s["started"] for s in rec["sessions"] if s["id"] == link.get("session") and s.get("started")),
                     default=None)
+        context = self.answer_context(cand, declined=action == "decline")
         result = None
         if link.get("session"):
-            result = self.session(team, prompts.owner_resume_message(link, action, answer) + self.parallel_note(),
+            result = self.session(team, prompts.owner_resume_message(link, action, answer, context)
+                                  + self.parallel_note(),
                                   phase, hid,
                                   resume=link["session"], since=since, title=cand.title, step="owner answer")
         if result is None or resume_failed(result):
             self.out(f"    session {link.get('session')} could not be resumed; starting a fresh {phase} session")
             result = self.session(team, self.work_prompt(cand, rec, self.goal_for(team))
-                                  + prompts.owner_fresh_note(link, action, answer) + self.parallel_note(),
+                                  + prompts.owner_fresh_note(link, action, answer, context) + self.parallel_note(),
                                   phase, hid, since=since, title=cand.title, step="owner answer")
         return self.finish(cand, rec, result, since)
+
+    def answer_context(self, cand: sel.Candidate, declined: bool = False) -> str:
+        """The work context of a session resumed with an answer: the undone tasks read now from the item's
+        artefact, the goal file's path in a goal run (answer-resume context D6)."""
+        profile = self.profile(cand.team)
+        undone = profile.checks.undone(self.cfg.team(cand.team).repo, cand.change)
+        goal_path = str(self.goal.path) if self.goal else None
+        return prompts.work_context(cand, undone, goal_path, declined, profile)
 
     def answer_candidate(self, hid: str, team: str, phase: str, rec: dict) -> sel.Candidate:
         try:
@@ -1359,7 +1370,9 @@ class Dispatcher:
             return None
         if verdict.get("note_for_owner"):
             self.team_decision(tri.team, team, hid, question, verdict)
-        message = prompts.resume_message(verdict, question, self.cfg.default_answer)
+        if rec.get("change") and not cand.change:  # the record knows the change once propose produced it
+            cand = dataclasses.replace(cand, change=rec["change"])
+        message = prompts.resume_message(verdict, question, self.cfg.default_answer, self.answer_context(cand))
         return self.session(team, message, cand.phase, hid, resume=asked.session_id, since=since or asked.started,
                             title=rec.get("title") or cand.title, step="triage answer")
 

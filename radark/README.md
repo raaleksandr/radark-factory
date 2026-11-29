@@ -598,6 +598,22 @@ escalated session with your answer (if the session cannot be resumed, a fresh se
 answer in its prompt). The handover closes itself once answered. Agents may also send `owner` direct requests
 (publishing a release, spending, credentials); those are ordinary handovers you answer the same way.
 
+So that one answer is enough, the resumed session (and the fresh fallback) is told more than the answer: after it
+comes a short work context — the handover ID and title, the phase, what is still undone (the unchecked tasks of the
+change's `tasks.md`, at most 15 lines, the rest counted; without a `tasks.md`, e.g. the `plain` profile or propose
+before the change exists, an instruction to re-read the handover with `ho show <ID>` and finish the phase), the path
+of the run's goal file in a goal run (not its text; the handover still sets the task), and a line that the answer
+resolves the question only and the session must continue the phase to its end, followed by how the phase ends (e.g.
+`ho done <ID>` for apply). For a refusal it continues the rest of the phase without that part. Example:
+
+```
+You are working on handover HO-1 "Show the retry button" in the apply phase.
+Still undone in tasks.md of the OpenSpec change `retry-button`:
+- [ ] 2.1 Add the button
+- [ ] 3.1 Test it
+The answer resolves your question only; it is not the end of the work. Continue the apply phase of HO-1 to its end. ...
+```
+
 **`BLOCKED: owner`.** The apply and act prompts tell the worker: if it only waits for another team's result, stop
 without committing or commenting just to record that; if a decision is needed that its team's instructions (its
 `CLAUDE.md`, the owner's goal) allow the team to take, take it, record it, inform the owner with a non-blocking
@@ -857,7 +873,8 @@ escalation.
   resumed: the record is dropped and the step runs again when due. A goal run's own counters start afresh.
 - **Product triage** (fallback for every question the rules do not settle): a read-only consultation in the
   product repository (`--tools Read,Grep,Glob`, `--json-schema` verdict `technical | product | owner`), then the
-  asking session is resumed with the default answer or the product decision. `owner`, a failed or malformed
+  asking session is resumed with the default answer or the product decision, followed by the same work context as
+  an owner answer (see **Owner workflow**). `owner`, a failed or malformed
   consultation, or more than `max_per_handover` triages ⇒ escalation. The consultation prompt tells the product team
   to decide everything its instructions (its `CLAUDE.md`, the owner's goal) allow it to decide and to answer `owner`
   only for what they reserve for the owner (or, where they say nothing, what a human must decide). The verdict may

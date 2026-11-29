@@ -618,14 +618,54 @@ def goal_check_prompt(goal: str, notice: str = "", running: list[dict] | None = 
     )
 
 
-def resume_message(verdict: dict, question: dict, default_answer: str) -> str:
+def resume_message(verdict: dict, question: dict, default_answer: str, context: str = "") -> str:
+    """`context`: the work context (`work_context`) appended after the answer (answer-resume context D1, D5)."""
     asked = json.dumps(question, ensure_ascii=False)
     if verdict["verdict"] == "product":
-        return (
+        text = (
             f"Answer to your question {asked}:\n\nProduct decision: {verdict['answer']}. "
             f"Reason: {verdict['reason']}. Record it in the change as a product decision and continue."
         )
-    return f"Answer to your question {asked}:\n\n{default_answer}"
+    else:
+        text = f"Answer to your question {asked}:\n\n{default_answer}"
+    return text + _with_context(context)
+
+
+UNDONE_MAX_LINES = 15
+UNDONE_MAX_CHARS = 200
+
+
+def work_context(c: Candidate, undone: list[str] | None, goal_path: str | None = None, declined: bool = False,
+                 profile: Profile | None = None) -> str:
+    """The work context of a session resumed with an answer (owner answer or refusal, product-triage answer):
+    handover, phase, what is undone, a pointer to the run's goal, and a line to continue the phase to its end
+    (answer-resume context D1-D4). `undone`: the unchecked lines of `tasks.md`, None when there is none."""
+    title = f' "{c.title}"' if c.title else ""
+    lines = [f"You are working on handover {c.handover}{title} in the {c.phase} phase."]
+    if undone:
+        lines.append(f"Still undone in tasks.md of {_change_ref(c, profile)}:")
+        for task in undone[:UNDONE_MAX_LINES]:
+            lines.append(task if len(task) <= UNDONE_MAX_CHARS else task[:UNDONE_MAX_CHARS - 3] + "...")
+        if len(undone) > UNDONE_MAX_LINES:
+            lines.append(f"... and {len(undone) - UNDONE_MAX_LINES} more unchecked tasks in tasks.md")
+    else:
+        lines.append(f"Re-read the handover and its history (`ho show {c.handover}`) and finish the phase.")
+    if goal_path:
+        lines.append(f"Owner's goal for this run: `{goal_path}` (read it if you need the context; your handover "
+                     "sets your task).")
+    if declined:
+        last = ("The refusal settles your question only; it is not the end of the work. Continue the rest of the "
+                f"{c.phase} phase of {c.handover} to its end without that part.")
+    else:
+        last = ("The answer resolves your question only; it is not the end of the work. Continue the "
+                f"{c.phase} phase of {c.handover} to its end.")
+    closing = _closing(c, profile)
+    lines.append(last + (" " + closing if closing else ""))
+    return "\n".join(lines)
+
+
+def _with_context(context: str) -> str:
+    return "\n\n" + context if context else ""
 
 
 # ---- escalation to the owner (design E2, E4, E6)
@@ -721,25 +761,28 @@ def idle_escalation_body(team: str, verdict: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def owner_resume_message(link: dict, action: str, answer: str) -> str:
+def owner_resume_message(link: dict, action: str, answer: str, context: str = "") -> str:
+    """`context`: the work context (`work_context`) appended after the answer (answer-resume context D1)."""
     asked = link.get("question")
     head = (f"You stopped to wait for the owner ({link.get('reason')})."
             + (f" Your question: {json.dumps(asked, ensure_ascii=False)}" if asked else ""))
     if action == "decline":
-        return (f"{head}\n\nThe owner declined:\n\n{_quote(answer)}\n\nDo not do that part. Record the refusal "
+        text = (f"{head}\n\nThe owner declined:\n\n{_quote(answer)}\n\nDo not do that part. Record the refusal "
                 "in the change (design or tasks notes) and continue with the rest of the phase without it.")
-    return (f"{head}\n\nThe owner answered:\n\n{_quote(answer)}\n\nRecord it in the change as the owner's "
-            "decision and continue.")
+    else:
+        text = (f"{head}\n\nThe owner answered:\n\n{_quote(answer)}\n\nRecord it in the change as the owner's "
+                "decision and continue.")
+    return text + _with_context(context)
 
 
-def owner_fresh_note(link: dict, action: str, answer: str) -> str:
-    """Appended to a fresh phase prompt when the escalated session cannot be resumed."""
+def owner_fresh_note(link: dict, action: str, answer: str, context: str = "") -> str:
+    """Appended to a fresh phase prompt when the escalated session cannot be resumed; `context` as above."""
     verb = "declined" if action == "decline" else "answered"
     asked = link.get("question")
     return (f"\n\nEarlier work on this handover stopped for the owner ({link.get('reason')})"
             + (f", question: {json.dumps(asked, ensure_ascii=False)}" if asked else "")
             + f". The owner {verb}:\n\n{_quote(answer)}\n\nTake this into account"
-            + (" and do not do that part." if action == "decline" else "."))
+            + (" and do not do that part." if action == "decline" else ".") + _with_context(context))
 
 
 def parse_blocked(text: str) -> str | None:

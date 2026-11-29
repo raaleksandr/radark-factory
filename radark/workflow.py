@@ -28,6 +28,7 @@ PROFILE_KEYS = {"phases", "noun", "artefact_label", "finished_words", "based_on"
 
 CHANGE_LINE_RE = re.compile(r"^\s*CHANGE:\s*`?([A-Za-z0-9._-]+)`?\s*$", re.M)
 CHECKED_RE = re.compile(r"^\s*[-*] \[[xX]\]", re.M)
+BOX_RE = re.compile(r"^\s*[-*] \[([^\]]*)\]")  # any checkbox line; done when the box holds only `x` (D2)
 
 
 class ProfileError(Exception):
@@ -93,6 +94,10 @@ class PlainChecks:
     def tasks(self, repo: Path, artefact: str | None) -> int | None:
         return None
 
+    def undone(self, repo: Path, artefact: str | None) -> list[str] | None:
+        """The unchecked task lines of the artefact's `tasks.md`; None without one (answer-resume context D2)."""
+        return None
+
     def snapshot(self, repo: Path, artefact: str | None) -> dict:
         """Taken when an item's work begins; `progress` compares against it (design T3)."""
         return {"heads": branch_heads(repo), "change": artefact, "tasks": self.tasks(repo, artefact)}
@@ -153,6 +158,16 @@ class DirChecks(PlainChecks):
                 encoding="utf-8", errors="replace")))
         except OSError:
             return None
+
+    def undone(self, repo: Path, artefact: str | None) -> list[str] | None:
+        if not artefact:
+            return None
+        try:
+            text = (self.path(repo, artefact) / "tasks.md").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        return [line.strip() for line in text.splitlines()
+                if (m := BOX_RE.match(line)) and m.group(1).strip().lower() != "x"]
 
     def progress(self, repo: Path, base: dict, phase: str | None, ignored: list[str] | None = None) -> list[str]:
         sources = []
