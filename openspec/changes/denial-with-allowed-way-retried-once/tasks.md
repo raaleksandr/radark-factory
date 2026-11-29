@@ -57,7 +57,7 @@ pipeline or product names, hub or run excerpts); examples use `product`, `app`, 
       happens, the message, the console/log line, when the owner is asked) and the temp rule's heredoc / message
       exception; neutral examples only
 - [x] 5.2 Check the diff holds nothing private; commit locally citing HO-20261129-ryxg
-- [ ] 5.3 `ho done HO-20261129-ryxg -m "..."` with: the finding on why RB-014 did not prevent the stop (proposal), what
+- [x] 5.3 `ho done HO-20261129-ryxg -m "..."` with: the finding on why RB-014 did not prevent the stop (proposal), what
       the retry does, the change name, the commits and the test counts; then `ho sync`
 
 ## Workflow follow-up
