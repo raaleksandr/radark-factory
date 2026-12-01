@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -189,6 +190,7 @@ class Dispatcher:
         self._goal_wait_hub: str | None = None  # hub state of the last goal check that ran next to work (D3)
         self._sent_scan: dict[str, list[dict]] | None = None  # this iteration's `ho list --from` per team
         self._fetched: tuple[dict, dict] | None = None  # inboxes and shows read by `holds`, reused by `snapshot`
+        self._seen: tuple[dict, dict] | None = None  # the last fetch, kept for `item_team` (read-only views D1)
         self._sender_waits: dict[str, list[dict]] = {}  # the last selection's decision requests (decision-request D5)
         self.dry = False  # dry-run: reads only, writes no goal.json
         self._started_once = False
@@ -324,6 +326,7 @@ class Dispatcher:
                 shows[hid] = self.hub.show(hid)
             except HoError as exc:
                 self.problem(f"ho show {hid} failed: {exc}")
+        self._seen = inboxes, shows
         return inboxes, shows
 
     def plan(self, held: dict[str, list] | None = None, dry: bool = False) -> list[sel.Candidate]:
@@ -334,7 +337,7 @@ class Dispatcher:
             self.update_sender_holds(self._sender_waits, inboxes, shows)
         for hid in self.closed_without_archive(shows):
             if dry:
-                rec = self.state.get(hid)
+                rec = self.state.get(hid) or {}
                 self.out(f"Would finish: {rec.get('team')} {hid} (closed by the author; profile "
                          f"{self.profile(rec.get('team')).name} has no archive phase)")
             else:
@@ -1924,11 +1927,26 @@ class Dispatcher:
             self.state.save()
         return held
 
-    def delegating_team(self, hid: str) -> str | None:
+    def delegating_team(self, hid: str, inboxes: dict | None = None) -> str | None:
         """The team in whose inbox the item is to act (from the inboxes `holds` read)."""
-        inboxes = (self._fetched or ({}, {}))[0]
+        inboxes = (self._fetched or ({}, {}))[0] if inboxes is None else inboxes
         return next((tid for tid, inbox in inboxes.items()
                      if any(i["id"] == hid for i in inbox.get("action_required", []))), None)
+
+    def item_team(self, hid: str) -> str | None:
+        """An item's team for the read-only views: its record's team, else from the last fetch of this call the team
+        in whose inbox it is to act, else its first recipient that is a configured team; None if none is known.
+        No hub call, no record created (read-only-views-item-without-record D1)."""
+        team = (self.state.get(hid) or {}).get("team")
+        if team:
+            return team
+        inboxes, shows = self._fetched or self._seen or ({}, {})
+        team = self.delegating_team(hid, inboxes)
+        if team:
+            return team
+        configured = set(self.cfg.team_ids())
+        to = (shows.get(hid) or {}).get("to")
+        return next((t for t in to if t in configured), None) if isinstance(to, list) else None
 
     # ---- a worker waits for its sender's decision (worker-decision-request-gives-sender-turn)
 
@@ -3715,7 +3733,7 @@ def dry_run(d: Dispatcher) -> int:
               f"{action}")
     held = d.holds(scan)
     for hid, waits in held.items():
-        print(f"Held (waits for a handover's result): {hid} ({d.state.get(hid).get('team')}) waits for "
+        print(f"Held (waits for a handover's result): {hid} ({d.item_team(hid) or '?'}) waits for "
               f"{waits_text(waits)}")
     if answers:
         print("\nOwner answers are handled before any new candidate.")
@@ -3763,7 +3781,7 @@ def paused_lines(d: Dispatcher) -> list[str]:
     out = ["Paused by goal:"]
     for hid, (reason, source) in skips.items():
         rec = d.state.get(hid) or {}
-        out.append(f"  {rec.get('team') or '?':<20} {hid}  {short_title(rec.get('title') or '', 50)} "
+        out.append(f"  {d.item_team(hid) or '?':<20} {hid}  {short_title(rec.get('title') or '', 50)} "
                    f"({reason}; {source})")
     return out
 
@@ -3981,6 +3999,18 @@ def main(argv=None) -> int:
     ex.add_argument("--path", dest="show_path", action="store_true",
                     help="print the path of the installed example file instead of its content")
     args = p.parse_args(argv)
+    try:
+        return command(args, argv)
+    except Exception as exc:  # never silent (read-only-views-item-without-record D4); handled errors return earlier
+        sys.stdout.flush()
+        print(f"radark: internal error in {args.command}: {type(exc).__name__}: {exc}", file=sys.stderr)
+        traceback.print_exc()
+        sys.stderr.flush()
+        return 1
+
+
+def command(args, argv) -> int:
+    """One parsed command; `main` reports an exception that escapes it."""
     for stream in (sys.stdout, sys.stderr):  # titles and agent text may not fit the console code page
         try:
             stream.reconfigure(errors="replace")

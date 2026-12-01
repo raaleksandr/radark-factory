@@ -65,3 +65,20 @@ handover allows.
   a configuration error and 0 for a normal `dry-run`.
 - `item_team` relies on `_fetched` from `holds`; `paused_lines` runs after `holds` in `dry_run`, so the data is there.
   Without fetched data it falls back to `None` → `?`, never an exception.
+
+## Apply notes
+
+- **Cause of the silent exit (task 2.1).** Reproduced the crash with the code before this change (a subprocess of
+  the entry point, fake hub, fresh run directory, stdout and stderr captured apart): exit 1 and the full
+  `AttributeError` traceback on stderr; the same through `python -c "...main()"` with an injected exception. The
+  console script installed on the test machine is an older release without the delegated hold and exits 0 on the
+  same hub. So radark itself never dropped the message: nothing in it replaces or silences stderr on that path
+  (`tee_console` is not used by `dry-run`, `reconfigure(errors="replace")` keeps the text). The silence came from
+  the caller's capture (for example only stdout read, or stderr lost by the shell wrapper). The guard of D4 still
+  makes the failure explicit with its own one-line message on stderr and flushes both streams.
+- `item_team` reads `_fetched` or, after `snapshot` consumed it, `_seen` (the last `fetch` of the same call):
+  `paused_lines` runs after `plan` in `dry_run`, when `_fetched` is already `None`.
+- Sweep (D2): the dry `Would finish:` line in `Dispatcher.plan` now guards its record too; `forecast` and `select`
+  already read records with a fallback; `status` reads `state.json` with its own guards (pinned by a test).
+- `main` now parses the arguments and calls `command(args, argv)` inside the guard; the error line names
+  `args.command` (`run` for `run --dry-run`).

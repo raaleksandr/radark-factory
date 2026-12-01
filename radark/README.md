@@ -38,6 +38,8 @@ given, whatever its name. Configuration keys are the same for both names.
 | `[goal]` `max_sessions`, `max_hours` | limits of a goal run: 40 sessions (every session counts: work, triage consultation, goal check), 12 hours (usage-limit waits count, sleeps of the computer do not); both positive; `--max-sessions` / `--max-hours` override them |
 
 A broken config (missing value, missing repository path, `ho` / `claude` not found) exits with code 2 and names the problem.
+An unexpected error inside a command is never silent: the command prints
+`radark: internal error in <command>: <type>: <message>` and the traceback on standard error, and exits with code 1.
 
 ### Compatibility of `ho`
 
