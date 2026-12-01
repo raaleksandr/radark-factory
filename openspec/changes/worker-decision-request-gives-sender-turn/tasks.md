@@ -56,7 +56,7 @@ names, hub or run excerpts); examples use `product`, `app`, `backend`. radark-ha
       the worker, the new console lines and run-log events
 - [x] 5.2 Full suite `python -m pytest radark/tests` passes; failing or flaky tests handled and reported per hub
       `AGENTS.md` §10
-- [ ] 5.3 Commit locally (citing HO-20261201-zmgv); `ho done HO-20261201-zmgv -m "..."` with: how a worker asks, how the
+- [x] 5.3 Commit locally (citing HO-20261201-zmgv); `ho done HO-20261201-zmgv -m "..."` with: how a worker asks, how the
       dispatcher routes and holds, that radark-handover did not change, the change name, commits, full-suite counts
 
 ## Implementation notes (apply)
