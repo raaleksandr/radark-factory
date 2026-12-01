@@ -77,7 +77,7 @@ pipeline or product names, hub or run excerpts); examples use `product`, `app`, 
       wrap-up-on-demand and resume descriptions that a goal run does not resume wrapped-up non-goal items; neutral
       examples only
 - [x] 5.2 Check the diff holds nothing private; commit locally citing HO-20261201-k3y5
-- [ ] 5.3 `ho done HO-20261201-k3y5 -m "..."` with: how "paused" is marked, what the dispatcher does with paused and
+- [x] 5.3 `ho done HO-20261201-k3y5 -m "..."` with: how "paused" is marked, what the dispatcher does with paused and
       wrapped-up items and at goal end, the change name, the commits and the full-suite counts; then `ho sync`
 
 ## Workflow follow-up
