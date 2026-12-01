@@ -188,6 +188,7 @@ class Dispatcher:
         self._goal_end: tuple[str, str] | None = None  # a goal verdict ended the run; ends after the workers (D3)
         self._goal_wait_hub: str | None = None  # hub state of the last goal check that ran next to work (D3)
         self._sent_scan: dict[str, list[dict]] | None = None  # this iteration's `ho list --from` per team
+        self._fetched: tuple[dict, dict] | None = None  # inboxes and shows read by `holds`, reused by `snapshot`
         self._sender_waits: dict[str, list[dict]] = {}  # the last selection's decision requests (decision-request D5)
         self.dry = False  # dry-run: reads only, writes no goal.json
         self._started_once = False
@@ -310,6 +311,12 @@ class Dispatcher:
         (predict-next-steps D6). held: by default the holds stored in the records (design H4)."""
         if held is None:
             held = {hid: rec["waiting_for"] for hid, rec in self.state.records.items() if rec.get("waiting_for")}
+        fetched, self._fetched = self._fetched, None  # read by `holds` just before: no second `ho show` (D4)
+        inboxes, shows = fetched or self.fetch()
+        return [(t.id, t.kind) for t in self.cfg.teams], inboxes, shows, held
+
+    def fetch(self) -> tuple[dict, dict]:
+        """Every team's inbox and the `ho show` of every handover selection reads; a failed `ho show` is left out."""
         inboxes = {t.id: self.hub.inbox(t.id) for t in self.cfg.teams}
         shows = {}
         for hid in sorted(sel.handovers_to_show(inboxes, self.state.records)):
@@ -317,7 +324,7 @@ class Dispatcher:
                 shows[hid] = self.hub.show(hid)
             except HoError as exc:
                 self.problem(f"ho show {hid} failed: {exc}")
-        return [(t.id, t.kind) for t in self.cfg.teams], inboxes, shows, held
+        return inboxes, shows
 
     def plan(self, held: dict[str, list] | None = None, dry: bool = False) -> list[sel.Candidate]:
         """`dry`: a dry run only reports the items it would finish without an archive phase."""
@@ -1872,19 +1879,33 @@ class Dispatcher:
         """Items held now: from the scan, and for a team whose `ho list` failed, the holds stored in its records,
         so a failing call neither releases nor creates a hold (design H2, H3)."""
         sent, failed = scan
-        held = sel.held_items(sent, self.state.records, self.state.escalation_links())
+        links = self.state.escalation_links()
+        held = sel.held_items(sent, self.state.records, links)
+        self._fetched = inboxes, shows = self.fetch()  # delegated work named on the item (delegated-work-holds-item D4)
+        listed = {i["id"] for tid, inbox in inboxes.items() if tid not in failed
+                  for i in inbox.get("action_required", [])}
+        for hid, waits in sel.delegated_items({t: s for t, s in sent.items() if t not in failed},
+                                              inboxes, shows, self.state.records, links).items():
+            held.setdefault(hid, []).extend(waits)
         for hid, rec in self.state.records.items():
             if rec.get("team") in failed and rec.get("waiting_for"):
                 held[hid] = rec["waiting_for"]
+            elif hid in listed and hid not in shows:  # its `ho show` failed: keep the stored delegated waits
+                kept = [w for w in rec.get("waiting_for") or [] if w.get("via") == "delegated"]
+                if kept:
+                    held[hid] = [w for w in held.get(hid, []) if w.get("via") != "delegated"] + kept
         return held
 
     def update_holds(self, scan) -> dict[str, list[dict]]:
         """Keep `waiting_for` in the records; one console line when a hold starts or ends (design H5)."""
         self._sent_scan = scan[0]  # the product team's handovers of a goal run (paused-work D2)
         held, changed = self.holds(scan), False
+        for hid, waits in held.items():  # a delegated wait may be on an item without a session yet
+            if hid not in self.state.records and any(w.get("via") == "delegated" for w in waits):
+                self.state.ensure(hid, self.delegating_team(hid))
         for hid, rec in self.state.records.items():
             old = rec.get("waiting_for") or []
-            new = [{k: w[k] for k in ("handover", "team", "state")} for w in held.get(hid, [])]
+            new = [{k: w[k] for k in ("handover", "team", "state", "via") if k in w} for w in held.get(hid, [])]
             if new == old:
                 continue
             changed, team = True, rec.get("team")
@@ -1902,6 +1923,12 @@ class Dispatcher:
         if changed:
             self.state.save()
         return held
+
+    def delegating_team(self, hid: str) -> str | None:
+        """The team in whose inbox the item is to act (from the inboxes `holds` read)."""
+        inboxes = (self._fetched or ({}, {}))[0]
+        return next((tid for tid, inbox in inboxes.items()
+                     if any(i["id"] == hid for i in inbox.get("action_required", []))), None)
 
     # ---- a worker waits for its sender's decision (worker-decision-request-gives-sender-turn)
 
@@ -2841,7 +2868,9 @@ class Dispatcher:
 
 
 def waits_text(waits: list[dict]) -> str:
-    return ", ".join(f"{w['handover']} ({w['team']}, {w['state']})" for w in waits)
+    """`H (team, state)`; a wait found through a delegation named on the item: `H (delegated, team, state)` (D5)."""
+    return ", ".join(f"{w['handover']} ({'delegated, ' if w.get('via') == 'delegated' else ''}{w['team']}, "
+                     f"{w['state']})" for w in waits)
 
 
 def percent(utilization: float | None) -> float:
@@ -3126,6 +3155,18 @@ def sender_hold_lines(d: "Dispatcher") -> list[str]:
     return [f"Held (waits for the sender's decision): {hid} ({w['team']}) asked {w['sender']} at {w['since']}"
             + ("" if w["configured"] else f" ({w['sender']} is not run by this dispatcher)")
             for hid, asked in d._sender_waits.items() for w in asked]
+
+
+def result_hold_status(cfg: config_mod.Config) -> list[str]:
+    """`status`: the items held for a handover's result, delegated or referenced, from the state file
+    (delegated-work-holds-item D5); the same text as `dry-run`."""
+    try:
+        data = json.loads((cfg.run_dir / "state.json").read_text(encoding="utf-8"))
+        return [f"Held (waits for a handover's result): {hid} ({rec.get('team')}) waits for {waits_text(w)}"
+                for hid, rec in (data.get("handovers") or {}).items()
+                if isinstance(w := rec.get("waiting_for"), list) and w]
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        return []
 
 
 def sender_hold_status(cfg: config_mod.Config) -> list[str]:
@@ -3601,6 +3642,8 @@ def status(config_arg: str | None) -> int:
         for line in stop_status(cfg):
             print(line)
         for line in goal_status(cfg):
+            print(line)
+        for line in result_hold_status(cfg):
             print(line)
         for line in sender_hold_status(cfg):
             print(line)

@@ -91,8 +91,15 @@ def test_openspec_prompts_unchanged():
     # the core-owned decision note of the work phases (worker-decision-request-gives-sender-turn D7) came later; it
     # is not part of the profile's rendering, so it is taken out before the comparison
     note = "\n\n" + prompts.decision_note(H)
+    # likewise the core-owned delegation note of apply and act (delegated-work-holds-item D6)
+    delegate = "\n\n" + prompts.delegate_note(H)
     for key in golden:
         text = now[key]
+        if key.startswith(("phase/apply", "phase/act")):
+            assert text.count(delegate) == 1, key
+        elif key.startswith(("phase/propose", "phase/review", "phase/archive")):
+            assert delegate not in text, key
+        text = text.replace(delegate, "")
         if key.startswith(("phase/propose", "phase/apply", "phase/act")):
             assert text.count(note) == 1, key
         elif key.startswith(("phase/review", "phase/archive")):

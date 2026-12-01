@@ -688,6 +688,15 @@ selectable again` when it ends. `dry-run` prints `Held (waits for a handover's r
 an item whose handover nobody will answer: close the waiting handover (`ho close <ID> --force -m "..."` as its
 sender team, or have the recipient decline it).
 
+**Delegated work.** A team that hands work of its item to another team should create the new handover with
+`ho new ... --ref <item>` and name the new handover's ID in its ack or comment on the item; the apply and act
+prompts say so. With the reference the hold above applies. Without it, the item is held all the same when an event
+of its team on the item (an ack, a comment; not `seen`) names, by full ID, a handover that the same team created,
+that is open, is not the item and not an escalation handover, and has a recipient whose part is not finished. Closed,
+finished, unknown or other teams' IDs do not hold. The hold ends, and the exceptions apply, as above; a failing
+`ho show` of the item or `ho list --from` of its team keeps the stored hold. Console, run log, `dry-run` and
+`status`: `HO-… (app) waits for HO-… (delegated, backend, pending); not selected until it is finished`.
+
 **Asking the sender for a decision.** A worker that needs the sender of its handover to decide something (accept a
 part, choose an option, answer a question) asks with `ho comment <ID> -m "Decision needed: <question>"` and ends its
 session; the propose, apply (new and returned) and act prompts say so. The marker is the first non-empty line of the

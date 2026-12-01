@@ -168,6 +168,37 @@ def held_items(sent: dict[str, list[dict]], records: dict[str, dict], links: set
     return held
 
 
+def delegated_items(sent: dict[str, list[dict]], inboxes: dict[str, dict], shows: dict[str, dict],
+                    records: dict[str, dict], links: set[str]) -> dict[str, list[dict]]:
+    """Items held because their team delegated the work to a handover it named on them (delegated-work-holds-item
+    D2): for an item O in team T's `action_required`, every full handover ID named in an event of T on O other
+    than `seen` counts when T created it (it is in `sent[T]`), it is open, it is not O, not an escalation and has a
+    recipient whose part is not finished. A handover that also references O is left to `held_items`.
+    Returns item -> [{handover, team, state, title, via: "delegated"}]."""
+    held: dict[str, list[dict]] = {}
+    for tid, inbox in inboxes.items():
+        own = {h["id"]: h for h in sent.get(tid) or []}
+        for item in inbox.get("action_required", []):
+            hid, rec = item["id"], records.get(item["id"])
+            if hid not in shows or is_escalation(item, links) or (rec and rec.get("team") not in (None, tid)):
+                continue
+            named = handover_ids("\n".join(e.get("body") or "" for e in shows[hid].get("events", [])
+                                           if e.get("team") == tid and e.get("action") != "seen"))
+            for nid in named:
+                h = own.get(nid)
+                if (h is None or nid == hid or h.get("status") != "open" or is_escalation(h, links)
+                        or hid in (h.get("refs") or [])):
+                    continue
+                states = h.get("recipients") or {}
+                held.setdefault(hid, []).extend(
+                    {"handover": nid, "team": r, "state": states.get(r, "pending"), "title": h.get("title") or "",
+                     "via": "delegated"}
+                    for r in h.get("to") or [] if not part_finished(h.get("expects"), states.get(r, "pending")))
+            if hid in held and not held[hid]:
+                del held[hid]
+    return held
+
+
 def handovers_to_show(inboxes: dict[str, dict], records: dict[str, dict]) -> set[str]:
     """IDs the caller must fetch with `ho show` before calling `candidates`."""
     ids, links = set(), escalation_links(records)

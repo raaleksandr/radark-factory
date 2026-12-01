@@ -105,6 +105,19 @@ def decision_note(handover: str) -> str:
     return DECISION_NOTE.replace("<ID>", handover)
 
 
+# apply (new and returned) and act prompts, core-owned (delegated-work-holds-item D6)
+DELEGATE_NOTE = (
+    "If you hand work of this handover to another team with `ho new`, pass `--ref <ID>` and name the new "
+    "handover's ID in your ack or comment on this handover; the dispatcher then holds this handover until that one "
+    "is finished."
+)
+
+
+def delegate_note(handover: str) -> str:
+    """DELEGATE_NOTE with the handover's ID in its `--ref`."""
+    return DELEGATE_NOTE.replace("<ID>", handover)
+
+
 def _profile(profile: Profile | None) -> Profile:
     return profile or workflow.builtin()
 
@@ -207,6 +220,8 @@ def phase_prompt(c: Candidate, goal: str | None = None, denials: list[dict] | No
             body += "\n\n" + time_limit_note(time_limits)
     if c.phase in ("propose", "apply", "act"):  # core-owned (decision-request D7)
         body += "\n\n" + decision_note(c.handover)
+    if c.phase in ("apply", "act"):  # core-owned (delegated-work-holds-item D6)
+        body += "\n\n" + delegate_note(c.handover)
     return _with_rule(head + body, goal, no_goal, p.render("standing-rule", values))
 
 
