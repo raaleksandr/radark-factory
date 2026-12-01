@@ -47,7 +47,7 @@ changed.
       line
 - [x] 4.2 Full suite `python -m pytest radark/tests` passes; failing or flaky tests handled and reported per hub
       `AGENTS.md` §10
-- [ ] 4.3 Commit locally (citing HO-20261201-ivi6); `ho done HO-20261201-ivi6 -m "..."` with: the forms chosen (a and
+- [x] 4.3 Commit locally (citing HO-20261201-ivi6); `ho done HO-20261201-ivi6 -m "..."` with: the forms chosen (a and
       b), how the hold is detected and released, the change name, commits, full-suite counts
 
 ## Notes (apply)
