@@ -665,7 +665,7 @@ Before every new step the dispatcher SHALL look for open handovers sent by a con
 - **THEN** the output names the handover, its sender and `backend`, and says it would be escalated; nothing is sent
 
 ### Requirement: Waiting for a handover's result
-An item SHALL be held, not selected as work, while its team has an open handover that references it and has a recipient whose part is not finished. A part is finished as `ho` defines it per `expects`: `ack` acknowledged or declined, `done` done or declined, `response` answered or declined; `pending` and `returned` are never finished. Escalation handovers do not hold an item. The hold ends when every such handover is finished or closed. A return of the held item by its own sender SHALL release it for one session only: once a session of the item's team for that item has started after the latest return, the item is held again until the hold ends or the sender returns it again.
+An item SHALL be held, not selected as work, while its team has an open handover that references it and has a recipient whose part is not finished. An item SHALL also be held while its work is delegated: an event of the item's team on the item other than `seen` (its acknowledgement, a comment) names, by full handover ID, a handover that the same team created, that is open, that is not the item itself and not an escalation handover, and that has a recipient whose part is not finished. A named ID that is unknown, closed, finished, an escalation handover or created by another team MUST NOT hold the item. A part is finished as `ho` defines it per `expects`: `ack` acknowledged or declined, `done` done or declined, `response` answered or declined; `pending` and `returned` are never finished. Escalation handovers do not hold an item. The hold ends when every such handover is finished or closed. A return of the held item by its own sender SHALL release it for one session only: once a session of the item's team for that item has started after the latest return, the item is held again until the hold ends or the sender returns it again. When a hub call needed to decide a hold fails, the hold stored for the item SHALL be kept for that check: a failing call neither releases nor creates a hold.
 
 #### Scenario: Waiting for a configured team
 - **WHEN** `app` has sent HO-20261025-mn12, referencing its item HO-20261025-pq34, to the configured team `backend`, and `backend`'s part is pending
@@ -703,8 +703,24 @@ An item SHALL be held, not selected as work, while its team has an open handover
 - **WHEN** an item is held for several loop iterations
 - **THEN** no session runs for it and its count of sessions without progress does not change
 
+#### Scenario: Delegated work named in the acknowledgement
+- **WHEN** `product` acknowledged HO-20261201-ab12 with a body naming HO-20261201-cd34, which `product` created without a reference to HO-20261201-ab12, and `app`'s part of HO-20261201-cd34 is pending
+- **THEN** HO-20261201-ab12 is not selected for `product`, its count of sessions without progress does not change, and it is neither stalled nor escalated for that wait
+
+#### Scenario: Delegated work finished
+- **WHEN** `app` marks HO-20261201-cd34 done, or HO-20261201-cd34 is closed, while HO-20261201-ab12 is still open
+- **THEN** HO-20261201-ab12 is selectable again as before
+
+#### Scenario: Named ID that does not hold
+- **WHEN** `product`'s acknowledgement of HO-20261201-ab12 names a handover that is closed, an ID the hub does not know, or a handover created by `app`
+- **THEN** HO-20261201-ab12 is not held and is selected as before
+
+#### Scenario: Acknowledged without delegation
+- **WHEN** `product` acknowledged HO-20261201-ab12 and no open handover of `product` references it or is named in its events
+- **THEN** HO-20261201-ab12 is selected as before, and sessions without progress count towards stalling it as before
+
 ### Requirement: Reporting a held item
-When an item starts being held the dispatcher SHALL print one console line naming the item, its team and each handover it waits for with the recipient and its state, and write a `waiting_for_handover` run-log event; when the hold ends it SHALL print one line and write `wait_ended`. `dry-run` SHALL list every held item with the handovers it waits for.
+When an item starts being held the dispatcher SHALL print one console line naming the item, its team and each handover it waits for with the recipient and its state, and write a `waiting_for_handover` run-log event; a wait found through a delegation named in the item's events (not through a reference) SHALL be marked `delegated` in that line, in the run-log event, in `dry-run` and in `status`, as `<handover> (delegated, <recipient>, <state>)`. When the hold ends it SHALL print one line and write `wait_ended`. `dry-run` SHALL list every held item with the handovers it waits for.
 
 #### Scenario: Hold starts and ends
 - **WHEN** HO-20261025-pq34 starts waiting for HO-20261025-mn12 and later `backend` finishes it
@@ -713,6 +729,10 @@ When an item starts being held the dispatcher SHALL print one console line namin
 #### Scenario: Dry run
 - **WHEN** the owner runs `dry-run` while HO-20261025-pq34 is held
 - **THEN** the output names HO-20261025-pq34, HO-20261025-mn12, `backend` and the part's state, and HO-20261025-pq34 is not offered as the next step
+
+#### Scenario: Delegated wait
+- **WHEN** HO-20261201-ab12 of `product` starts being held because its acknowledgement names HO-20261201-cd34, whose `app` part is pending
+- **THEN** the console shows one line saying HO-20261201-ab12 (`product`) waits for HO-20261201-cd34 (delegated, `app`, pending) and is not selected until it is finished, and `dry-run` shows the same wait
 
 ### Requirement: Asking the sender for a decision
 A worker SHALL ask the sender of a handover for a decision (acceptance of a part, a choice, an answer) with a `ho comment` on that handover whose first non-empty line starts with `Decision needed:` (case-insensitive; leading spaces and Markdown list, quote or emphasis marks ignored). Such a comment is a *decision request*; a comment without that first line is not, and SHALL NOT change the picking. A decision request SHALL stay open until the sender team records any event other than `seen` on the handover after it (a comment, a return, a close or another action); the worker's own `done` or `decline` ends its part as before. A handover a team sent to itself has no decision request. The prompts of the propose, apply (new and returned) and act phases SHALL tell the worker how to ask, that it then ends the session, and that a finished result is reported with `ho done` instead, the sender's review being the acceptance. The dispatcher reads decision requests from the events of `ho show --json`; no `ho` change is needed.
@@ -2736,3 +2756,14 @@ The example configuration files `radark.toml.example` and `machine.toml.example`
 #### Scenario: Replacing on request
 - **WHEN** the owner runs `radark example-config -o radark.toml --force` and `radark.toml` exists
 - **THEN** the file is replaced by the example, and the exit code is 0
+
+### Requirement: Linking delegated work in work prompts
+The apply prompts (new and returned) and the act prompt of every workflow profile SHALL carry one dispatcher-owned sentence: when the team hands work of this handover to another team with `ho new`, it passes `--ref <this handover's ID>` and names the new handover's ID in its acknowledgement or comment on this handover, so the handover is held until that work is finished. Propose, review and archive prompts SHALL NOT carry it. Profile template files are not changed by this sentence.
+
+#### Scenario: Act prompt asks for the reference
+- **WHEN** the dispatcher renders the act prompt for `product` on HO-20261201-ab12
+- **THEN** the prompt tells the team to pass `--ref HO-20261201-ab12` to `ho new` when it delegates the work and to name the new handover's ID on HO-20261201-ab12
+
+#### Scenario: Not in review
+- **WHEN** the dispatcher renders a review or archive prompt
+- **THEN** the prompt does not carry the delegation sentence
