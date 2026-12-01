@@ -4,7 +4,8 @@ Read keys: "inbox:<team>", "show:<id>", "list:<team>". A value {"exit": N, "erro
 a top-level key named after a write command (e.g. "new") with such a value makes that command fail.
 Write commands change the file: `new` adds "show:<id>", a recipient inbox item and a "list:<team>" item;
 `respond` / `decline` add the recipient's event and, with auto-close, a sender `close` event (set
-"no_auto_close_on_decline": true to keep a declined handover open); `close` closes; `sync` does nothing.
+"no_auto_close_on_decline": true to keep a declined handover open); `close` closes; `comment` adds the acting
+team's `comment` event and changes nothing else; `sync` does nothing.
 `teams` lists the teams of hub.json in HO_HUB.
 Timing keys (harness-survive-sleep): "_delay": {cmd: seconds} waits before answering; "_hang_once": [cmd] makes the
 next such call hang (60 s) and "_die_once": [cmd] makes it exit 1 with no output; either is used up by that call.
@@ -120,6 +121,14 @@ if cmd == "new":
     inbox = data.setdefault(f"inbox:{to}", {"action_required": [], "to_review": []})
     inbox.setdefault("action_required", []).append({**summary(h), "my_state": "pending"})
     data.setdefault(f"list:{team}", {"items": []})["items"].append(summary(h))
+    save_and_print(summary(h))
+if cmd == "comment":  # an event of the acting team; no state or inbox changes
+    key = f"show:{args[1]}"
+    if key not in data:
+        fail({"exit": 2, "error": {"code": "handover_not_found", "message": "not found"}})
+    h, at = data[key], now()
+    h["events"].append({"at": at, "team": team, "action": "comment", "body": (opt("-m") or stdin or "") + "\n"})
+    h["last_activity"] = at
     save_and_print(summary(h))
 FINAL = {"respond": "answered", "decline": "declined", "done": "done"}
 if cmd in ("respond", "decline", "close", "ack", "done"):

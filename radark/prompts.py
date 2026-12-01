@@ -91,6 +91,20 @@ REVIEW_LOCAL_TODO = (
 )
 
 
+# propose, apply (new and returned) and act prompts, core-owned (worker-decision-request-gives-sender-turn D7)
+DECISION_NOTE = (
+    "If you need the sender of this handover to decide something (accept a part, choose an option, answer a "
+    "question), ask with `ho comment <ID> -m \"Decision needed: <question>\"` and end the session; the dispatcher "
+    "gives the sender the next turn and runs you again after it answers. A finished result needs no such request: "
+    "report it with `ho done`, the sender's review accepts it. A comment without that first line is only a note."
+)
+
+
+def decision_note(handover: str) -> str:
+    """DECISION_NOTE with the handover's ID in its `ho comment` command."""
+    return DECISION_NOTE.replace("<ID>", handover)
+
+
 def _profile(profile: Profile | None) -> Profile:
     return profile or workflow.builtin()
 
@@ -191,7 +205,29 @@ def phase_prompt(c: Candidate, goal: str | None = None, denials: list[dict] | No
             )
         if time_limits:
             body += "\n\n" + time_limit_note(time_limits)
+    if c.phase in ("propose", "apply", "act"):  # core-owned (decision-request D7)
+        body += "\n\n" + decision_note(c.handover)
     return _with_rule(head + body, goal, no_goal, p.render("standing-rule", values))
+
+
+def decision_prompt(c: Candidate, goal: str | None = None, no_goal: str | None = None,
+                    profile: Profile | None = None) -> str:
+    """The sender's turn on a worker's decision request (decision-request D4); core-owned, no profile template."""
+    p = _profile(profile)
+    askers = ", ".join(f"`{t}`" for t in c.askers) or "the worker"
+    them = c.askers[0] if len(c.askers) == 1 else "<team>"
+    body = (
+        f"Handover {c.handover} (\"{c.title}\"). Phase: review (decision request).\n\n"
+        + _HUB + f"Your team is the sender of this handover; {askers} "
+        + ("asks" if len(c.askers) <= 1 else "ask") + " your team for a decision on it:\n\n"
+        + (c.decision_request or "(no request text)") + "\n\n"
+        f"Read the handover with `ho show {c.handover} --json`, decide, and answer on the handover: "
+        f"`ho comment {c.handover} -m \"...\"` with the decision or the answer, "
+        f"`ho return {c.handover} --to {them} -m \"...\"` if the work must change, or `ho close {c.handover}` only "
+        "if the work is finished and accepted. Do not start the worker's work yourself; the dispatcher runs the "
+        "worker again after your answer."
+    )
+    return _with_rule(body, goal, no_goal, p.render("standing-rule", template_values(c, p)))
 
 
 def _hours(seconds: float) -> str:

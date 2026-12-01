@@ -103,6 +103,10 @@ def apply_outcome(cand: sel.Candidate, kinds: dict[str, str], inboxes: dict, sho
     rec = records.get(hid)
     if cand.timeout_resume and rec:  # the cut session finishes its phase (design D3)
         rec.pop("resume_after_timeout", None)
+    if cand.kind == "decision":  # the sender answers by comment: the request ends (decision-request D6)
+        event(show, at, team, "comment")
+        asked = ", ".join(cand.askers) or "the worker"
+        return f"answers the decision request; {asked} selectable again"
     if cand.phase == "review":
         event(show, at, team, "close")
         show["status"] = "closed"

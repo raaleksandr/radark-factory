@@ -688,6 +688,27 @@ selectable again` when it ends. `dry-run` prints `Held (waits for a handover's r
 an item whose handover nobody will answer: close the waiting handover (`ho close <ID> --force -m "..."` as its
 sender team, or have the recipient decline it).
 
+**Asking the sender for a decision.** A worker that needs the sender of its handover to decide something (accept a
+part, choose an option, answer a question) asks with `ho comment <ID> -m "Decision needed: <question>"` and ends its
+session; the propose, apply (new and returned) and act prompts say so. The marker is the first non-empty line of the
+comment (any case; leading spaces and Markdown list, quote or emphasis marks are ignored); a comment without it is
+only a note and changes nothing. A finished result needs no request: the worker reports it with `ho done`, and the
+sender's review is the acceptance. The request stays open until the sender team records any event other than `seen`
+on the handover after it (a comment, a return, a close). While it is open, the worker gets no session for that
+handover (no new phase, no session released by a return, no resume), so the wait counts no sessions without progress
+and never stalls; the sender, if it is a configured team, gets a `decision` candidate with the time of the request as
+its hub activity. Its session (phase `review`, run-log `kind: "decision"`) gets a prompt that quotes the request and
+asks for an answer on the handover with `ho comment`, `ho return <ID> --to <worker>` or `ho close` (only if the work
+is finished and accepted); it is complete, and progress, once the sender records an event on the handover, otherwise
+it counts as a session without progress for the item and the sender is offered the decision again. When the sender
+answers, the worker is selected as before, including a pending resume. If the sender is not a configured team (for
+example the owner), the worker is held all the same and the sender answers on the hub; nothing is escalated. Console:
+`12:31  HO-… (app) waits for the sender's decision (product); not selected until product answers` (or `owner is not
+run by this dispatcher`) once when the hold starts, the decision session's start line carries `sender asked for a
+decision (app)`, and `HO-… (app): product answered; selectable again` when it ends. `dry-run` and `status` print
+`Held (waits for the sender's decision): HO-… (app) asked product at <time>` per held worker; `plan` assumes the
+sender answers with a comment. No `ho` change is needed: the dispatcher reads the comment events of `ho show --json`.
+
 Manual fallback (still works): `escalations` lists items with their session and escalation handover; answer with
 `claude --resume <session-id>` in the team repository, then `clear <ID>` (an answer given later in the hub is then
 ignored). If sending the handover failed (`escalation_send_failed`), only the manual path is available for that
@@ -697,7 +718,8 @@ escalation.
 
 - **Selection:** `ho inbox --json` per team → `action_required` (work) and `to_review` (review), plus records in
   phase `done` whose handover `ho show` shows closed (archive). Newest hub activity first, ties by team order;
-  escalated / stalled items are skipped, and so are work items held while their team waits for a handover's
+  escalated / stalled items are skipped, and so are a worker's items while it waits for its sender's decision
+  (a `decision` candidate of the sender goes in their place, see [Owner workflow](#owner-workflow-escalations)) and work items held while their team waits for a handover's
   result (`ho list --from <team> --status all`, read once per loop iteration for every configured team; see
   [Owner workflow](#owner-workflow-escalations)). Phases: technical new → `propose` (asks for a final `CHANGE: <name>`
   line; fallback: the newest change citing the handover ID; a propose after which neither names a change, whatever
@@ -1038,7 +1060,7 @@ checks_used), `limit_check` (team, check_team, handover, session, check_session,
 `escalation_send_failed` (error), `owner_answer` (action `respond | decline`, answer, session), `unconfigured_team`
 (handover, sender, team, state `pending | acknowledged | returned`, item or null, escalation handover ID or null),
 `waiting_for_handover` (handover, team, waits: handover, team, state; when a hold starts or its set changes),
-`wait_ended` (handover, team, handovers), `usage_limit`
+`wait_ended` (handover, team, handovers), `waiting_for_sender` (handover, team, sender, since, configured; when a worker's decision request starts a hold), `sender_answered` (handover, team, sender, action), `usage_limit`
 (window, resets_at — or backoff_minutes for the fallback), `usage_threshold` (team, handover, window, utilization,
 resets_at), `usage_wait` (window, utilization, resets_at, until, minutes, cause `threshold | limit_hit`; once per
 wait), `usage_resume` (window, cause), `keep_awake_setting` (mode `on | until | range`, text, until, start, end), `keep_awake` (on, at), `idle_ask` (team, cause `hub | retry | regular | time`, blocked), `idle_verdict`, `idle_verdict_invalid`, `idle_regular_limit` (team, streak), `idle_escalation_skipped` (team, items), `ended_goal_notice` (team, key, session, outcome, counted), `goal_start` (path, goal, hash,

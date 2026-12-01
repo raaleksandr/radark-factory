@@ -9,6 +9,10 @@ HANDOVER_ID = re.compile(r"(?<![A-Za-z0-9-])[A-Za-z]+-\d{8}-[a-z0-9]{4,}(?![A-Za
 PAUSED_LINE = re.compile(r"^\s*(?:[-*]\s*)*paused:", re.IGNORECASE)
 PAUSED_REASON = "paused by goal"
 WRAPPED_REASON = "wrapped up by the owner, not goal work"
+# a worker's request for its sender's decision (worker-decision-request-gives-sender-turn D1): the first non-empty
+# line of a `ho comment` starts with this marker, after spaces and Markdown list, quote or emphasis marks, any case
+DECISION_LINE = re.compile(r"^[\s*_>-]*decision needed:", re.IGNORECASE)
+DECISION_REASON = "sender asked for a decision"
 
 
 def handover_ids(text: str) -> list[str]:
@@ -30,7 +34,7 @@ def goal_text_ids(goal: str) -> list[str]:
 
 @dataclass
 class Candidate:
-    kind: str  # work | review | archive
+    kind: str  # work | review | archive | decision
     team: str
     handover: str
     title: str
@@ -43,6 +47,8 @@ class Candidate:
     resume_session: str | None = None
     timeout_resume: dict | None = None  # the record's resume_after_timeout this candidate uses (design T4)
     goal_work: bool = False  # in a goal run: the item is goal work, picked before other work (paused-work D5)
+    decision_request: str | None = None  # a decision candidate: the open requests, quoted (decision-request D3)
+    askers: tuple[str, ...] = ()  # a decision candidate: the recipient teams that asked, in team order
 
 
 def latest_activity(show: dict) -> str:
@@ -69,6 +75,58 @@ def return_used(show: dict, rec: dict | None, team: str) -> bool:
     if not at or not rec:
         return False
     return any(s.get("team") == team and (s.get("started") or "") > at for s in rec.get("sessions") or [])
+
+
+def is_decision_request(event: dict) -> bool:
+    """A `comment` whose first non-empty line starts with `Decision needed:` (decision-request D1)."""
+    if event.get("action") != "comment":
+        return False
+    lines = [line for line in (event.get("body") or "").splitlines() if line.strip()]
+    return bool(lines) and bool(DECISION_LINE.match(lines[0]))
+
+
+def open_requests(show: dict, team: str) -> list[dict]:
+    """`team`'s open decision request on the handover, as a list of at most one event: its latest request, when the
+    sender team has recorded no event other than `seen` after it; none for a handover a team sent to itself (D2)."""
+    sender = show.get("from")
+    if not sender or sender == team:
+        return []
+    events = show.get("events") or []
+    asked = [e for e in events if e.get("team") == team and is_decision_request(e)]
+    if not asked:
+        return []
+    last = max(asked, key=lambda e: e.get("at", ""))
+    if any(e.get("team") == sender and e.get("action") != "seen" and e.get("at", "") > last.get("at", "")
+           for e in events):
+        return []
+    return [last]
+
+
+def sender_waits(teams: list[tuple[str, str]], inboxes: dict[str, dict], shows: dict[str, dict],
+                 records: dict[str, dict]) -> dict[str, list[dict]]:
+    """Items held while their worker waits for its sender's decision (decision-request D5): handover ID ->
+    [{team, sender, since, request, configured}], one entry per asking recipient in team order; escalated or stalled
+    items and escalation handovers are left out, as in `candidates`."""
+    kinds = dict(teams)
+    links = escalation_links(records)
+    out: dict[str, list[dict]] = {}
+    for tid, _ in teams:
+        for item in inboxes.get(tid, {}).get("action_required", []):
+            hid = item["id"]
+            if _blocked(records.get(hid)) or is_escalation(item, links) or hid not in shows:
+                continue
+            show = shows[hid]
+            for e in open_requests(show, tid):
+                out.setdefault(hid, []).append({
+                    "team": tid, "sender": show.get("from"), "since": e.get("at", ""),
+                    "request": (e.get("body") or "").strip(), "configured": show.get("from") in kinds})
+    return out
+
+
+def quoted_requests(asked: list[dict]) -> str:
+    """The open requests of a handover for the sender's prompt: `<team> asks:` and the request as a quote."""
+    return "\n\n".join(f"{w['team']} asks:\n" + "\n".join("> " + line for line in w["request"].splitlines())
+                       for w in asked)
 
 
 def is_closed(show: dict) -> bool:
@@ -178,11 +236,14 @@ def _candidates(teams, inboxes, shows, records, held, phases) -> list[Candidate]
     order = {tid: i for i, (tid, _) in enumerate(teams)}
     links = escalation_links(records)
     out: list[Candidate] = []
+    waits = sender_waits(teams, inboxes, shows, records)
     for tid, _ in teams:
         inbox = inboxes.get(tid, {})
         for item in inbox.get("action_required", []):
             hid, rec = item["id"], records.get(item["id"])
             if _blocked(rec) or is_escalation(item, links):
+                continue
+            if any(w["team"] == tid for w in waits.get(hid, [])):  # held for its sender's decision (D5)
                 continue
             show = shows.get(hid, {})
             phase = work_phase(kinds[tid], item, rec, (phases or {}).get(tid, FULL_PHASES))
@@ -209,6 +270,19 @@ def _candidates(teams, inboxes, shows, records, held, phases) -> list[Candidate]
                 recency=latest_activity(show) if show else item.get("last_activity", ""),
                 team_index=order[tid], resume_session=timed["session"] if timed else None, timeout_resume=timed,
             ))
+    for hid, asked in waits.items():  # the sender's turn (decision-request D3)
+        sender = asked[0]["sender"]
+        if not asked[0]["configured"]:
+            continue
+        show, rec = shows[hid], records.get(hid)
+        timed = _timeout_resume(rec, sender)
+        out.append(Candidate(
+            kind="decision", team=sender, handover=hid, title=show.get("title", ""), phase="review",
+            recency=max(w["since"] for w in asked), team_index=order[sender], change=rec.get("change") if rec else None,
+            expects=show.get("expects"), resume_session=timed["session"] if timed else None, timeout_resume=timed,
+            decision_request=quoted_requests(asked),
+            askers=tuple(w["team"] for w in asked),
+        ))
     for hid, rec in records.items():
         tid = rec.get("team")
         if rec.get("phase") != "done" or kinds.get(tid) != "technical" or _blocked(rec):

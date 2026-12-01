@@ -188,6 +188,7 @@ class Dispatcher:
         self._goal_end: tuple[str, str] | None = None  # a goal verdict ended the run; ends after the workers (D3)
         self._goal_wait_hub: str | None = None  # hub state of the last goal check that ran next to work (D3)
         self._sent_scan: dict[str, list[dict]] | None = None  # this iteration's `ho list --from` per team
+        self._sender_waits: dict[str, list[dict]] = {}  # the last selection's decision requests (decision-request D5)
         self.dry = False  # dry-run: reads only, writes no goal.json
         self._started_once = False
         self._drain_note = False
@@ -321,6 +322,9 @@ class Dispatcher:
     def plan(self, held: dict[str, list] | None = None, dry: bool = False) -> list[sel.Candidate]:
         """`dry`: a dry run only reports the items it would finish without an archive phase."""
         teams, inboxes, shows, held = self.snapshot(held)
+        self._sender_waits = sel.sender_waits(teams, inboxes, shows, self.state.records)
+        if not dry:
+            self.update_sender_holds(self._sender_waits, inboxes, shows)
         for hid in self.closed_without_archive(shows):
             if dry:
                 rec = self.state.get(hid)
@@ -464,14 +468,16 @@ class Dispatcher:
     # ---- one work item
 
     def run_candidate(self, cand: sel.Candidate) -> SessionResult:
-        rec = self.state.ensure(cand.handover, cand.team if cand.kind != "review" else self._worker(cand))
+        rec = self.state.ensure(cand.handover, self._worker(cand) if cand.kind in ("review", "decision") else cand.team)
         if cand.title and not rec.get("title"):  # for resumes and escalations later (design D4)
             rec["title"] = cand.title
         title = cand.title or rec.get("title")
         goal = self.goal_for(cand.team)
+        decision = decision_step(cand)  # the sender's turn on a decision request (decision-request D6)
         if not cand.timeout_resume:
             result = self.session(cand.team, self.start_prompt(cand, rec, goal, lock=False), cand.phase,
-                                  cand.handover, resume=cand.resume_session, title=title)
+                                  cand.handover, resume=cand.resume_session, title=title, step=decision,
+                                  kind=cand.kind)
             return self.finish(cand, rec, result)
         rec.pop("resume_after_timeout", None)  # one resume per time-limited session (design T4)
         info = cand.timeout_resume
@@ -482,11 +488,11 @@ class Dispatcher:
                        reason=info.get("reason"), duration_s=info.get("duration_s"), phase=cand.phase)
         step = "resume after time limit" if info.get("reason") in TIME_LIMIT else "resume after interruption"
         result = self.session(cand.team, self.start_prompt(cand, rec, goal, lock=lock.is_file()), cand.phase,
-                              cand.handover, resume=info["session"], title=title, step=step)
+                              cand.handover, resume=info["session"], title=title, step=step, kind=cand.kind)
         if resume_failed(result):
             self.out(f"    session {info['session']} could not be resumed; starting a fresh {cand.phase} session")
             result = self.session(cand.team, self.work_prompt(cand, rec, goal) + self.parallel_note(), cand.phase,
-                                  cand.handover, title=title)
+                                  cand.handover, title=title, step=decision, kind=cand.kind)
         return self.finish(cand, rec, result)
 
     def finish(self, cand: sel.Candidate, rec: dict, result: SessionResult, since: str | None = None) -> SessionResult:
@@ -536,15 +542,16 @@ class Dispatcher:
 
     def _worker(self, cand: sel.Candidate) -> str:
         rec = self.state.get(cand.handover)
-        return rec["team"] if rec else cand.team
+        return rec["team"] if rec else (cand.askers[0] if cand.askers else cand.team)
 
     def session(self, team: str, prompt: str, phase: str, handover: str | None, *, resume: str | None = None,
                 tools: list[str] | None = None, json_schema: dict | None = None,
                 since: str | None = None, title: str | None = None, step: str | None = None,
-                wrap_up: bool = False) -> SessionResult:
+                wrap_up: bool = False, kind: str | None = None) -> SessionResult:
         """`since`: start of the item's work when this session continues it (triage or owner resume); progress
         is then measured from that session's snapshot, otherwise from a snapshot taken now (design T3).
-        `title` and `step` (a resume's kind) are for the console only (console-progress D1).
+        `title` and `step` (a resume's kind) are for the console only (console-progress D1); `kind`: the candidate's
+        kind, in the run log when it is `decision` (decision-request D6).
         `wrap_up`: this is the wrap-up of a session stopped at its last time limit: limited to the grace period,
         no limit check and no second wrap-up (wrap-up W4). A work session stopped for a wrap-up is resumed here
         and the wrap-up session's result is returned."""
@@ -553,8 +560,9 @@ class Dispatcher:
         work = bool(handover) and phase != "consult"
         rec = self.state.ensure(handover, team) if work else None
         base = self.profile(team).checks.snapshot(repo, rec.get("change")) if work and since is None else None
+        tag = {"kind": kind} if kind == "decision" else {}
         self.log.write("session_start", team=team, repo=str(repo), handover=handover, phase=phase,
-                       prompt=prompt, resume=resume)
+                       prompt=prompt, resume=resume, **tag)
         if handover and not title:
             title = (self.state.get(handover) or {}).get("title")
         ctx = self.ctx()
@@ -673,7 +681,7 @@ class Dispatcher:
         stopped = stopped or end_wrap or owner_resume
         if self._cleanup_pending and not stopped:  # a wrapped-up session counts once its wrap-up ends (D2, D7)
             self.ended_goal_given(team, r)
-        self.log.write("session_end", team=team, handover=handover, phase=phase, session=r.session_id,
+        self.log.write("session_end", team=team, handover=handover, phase=phase, session=r.session_id, **tag,
                        exit_code=r.exit_code, outcome=r.outcome, duration_s=r.duration_s,
                        auto_answers=len(r.markers_of("auto_answer")), denials=len(r.denials),
                        escalations=len(r.markers_of("escalation")), timed_out=r.timed_out,
@@ -1296,14 +1304,20 @@ class Dispatcher:
             if progress or (r.outcome == "finished" and not rec.get("change")):
                 rec["phase"] = "archived"
                 progress = True
+        other = rec.get("resume_after_timeout")
+        keep = bool(other and other.get("team") != team and cand.kind == "decision")  # the worker's resume waits (D5)
         if r.outcome == "interrupted":  # resumed whatever it did; the counter stays (sleep-aware D4)
+            if keep:
+                return
             if rec.get("phase") == "archived":
                 rec.pop("resume_after_timeout", None)
             else:
                 rec["resume_after_timeout"] = {"session": r.session_id, "team": team, "phase": cand.phase,
                                                "reason": r.interrupt_cause, "duration_s": r.duration_s}
             return
-        if r.timeout_reason and progress:  # continue it in its own context next time (design T4)
+        if keep:
+            pass
+        elif r.timeout_reason and progress:  # continue it in its own context next time (design T4)
             rec["resume_after_timeout"] = {"session": r.session_id, "team": team, "phase": cand.phase,
                                            "reason": r.timeout_reason, "duration_s": r.duration_s,
                                            **({"limit_reason": r.limit_reason} if r.limit_reason else {})}
@@ -1398,7 +1412,7 @@ class Dispatcher:
     def phase_complete(self, cand: sel.Candidate, rec: dict, r: SessionResult, since: str) -> bool:
         """The phase's own completion signal since `since` (escalate-denial D2): propose, a change; apply or act,
         the worker's `done` / `decline` / `respond` (no-loop N3: answered); review, a close or a return to the worker;
-        archive, the change archived."""
+        a decision session, any event of the sender on the handover; archive, the change archived."""
         if cand.phase == "propose":
             return bool(self.session_change(cand.team, cand.handover, r))
         if cand.phase == "archive":
@@ -1411,6 +1425,10 @@ class Dispatcher:
         worker = rec.get("team")
         for e in show.get("events", []):
             if e.get("at", "") <= since:
+                continue
+            if cand.kind == "decision":  # any answer of the sender on the handover (decision-request D3)
+                if e.get("team") == cand.team and e.get("action") != "seen":
+                    return True
                 continue
             if (cand.phase in ("apply", "act") and e.get("team") == worker
                     and e.get("action") in ("done", "decline", "respond")):
@@ -1453,6 +1471,8 @@ class Dispatcher:
         carries the no-goal block (goal-ends-with-run D1)."""
         no_goal = None if goal else self.no_goal_for(cand.team)
         profile = self.profile(cand.team)
+        if cand.kind == "decision":  # core-owned (decision-request D4)
+            return prompts.decision_prompt(cand, goal, no_goal=no_goal, profile=profile)
         if cand.phase == "review":
             denials = rec.pop("unescalated_denials", None) if consume else rec.get("unescalated_denials")
             return prompts.phase_prompt(cand, goal, denials=denials,
@@ -1882,6 +1902,49 @@ class Dispatcher:
         if changed:
             self.state.save()
         return held
+
+    # ---- a worker waits for its sender's decision (worker-decision-request-gives-sender-turn)
+
+    def update_sender_holds(self, waits: dict[str, list[dict]], inboxes: dict[str, dict],
+                            shows: dict[str, dict]) -> None:
+        """Keep `waiting_for_sender` in the records; one console line and run-log event when a hold starts or ends
+        (decision-request D5, D6). Selection reads the events itself; this is only for the console, the log,
+        dry-run and status. An item whose `ho show` failed, or that is escalated or stalled, keeps its old value."""
+        listed = {i["id"] for inbox in inboxes.values() for i in inbox.get("action_required", [])}
+        changed = False
+        for hid, asked in waits.items():
+            new = {"team": asked[0]["sender"], "since": min(w["since"] for w in asked),
+                   "askers": [w["team"] for w in asked]}
+            rec = self.state.ensure(hid, asked[0]["team"])
+            old = rec.get("waiting_for_sender")
+            if old == new:
+                continue
+            changed = True
+            rec["waiting_for_sender"] = new
+            if old:
+                continue
+            who, sender = ", ".join(new["askers"]), new["team"]
+            configured = asked[0]["configured"]
+            self.log.write("waiting_for_sender", handover=hid, team=who, sender=sender, since=new["since"],
+                           configured=configured)
+            self.out(f"{stamp()}  {hid} ({who}) waits for the sender's decision ({sender}); "
+                     + (f"not selected until {sender} answers" if configured
+                        else f"{sender} is not run by this dispatcher"))
+        for hid, rec in self.state.records.items():
+            old = rec.get("waiting_for_sender")
+            if not old or hid in waits or self.state.blocked(hid) or (hid in listed and hid not in shows):
+                continue
+            changed = True
+            del rec["waiting_for_sender"]
+            answer = next((e for e in (shows.get(hid) or {}).get("events", [])
+                           if e.get("team") == old["team"] and e.get("action") != "seen"
+                           and e.get("at", "") > old.get("since", "")), None)
+            who = ", ".join(old.get("askers") or [rec.get("team")])
+            self.log.write("sender_answered", handover=hid, team=who, sender=old["team"],
+                           action=answer.get("action") if answer else None)
+            self.out(f"{stamp()}  {hid} ({who}): {old['team']} answered; selectable again")
+        if changed:
+            self.state.save()
 
     # ---- goal run (goal-run)
 
@@ -3051,6 +3114,32 @@ def quick_edit_off(kernel32=None) -> bool:
     return bool(kernel32.SetConsoleMode(handle, (mode.value & ~0x40) | 0x80))  # -QUICK_EDIT, +EXTENDED_FLAGS
 
 
+def decision_step(cand: sel.Candidate) -> str | None:
+    """The pick reason of a decision session for its start and end lines (decision-request D6)."""
+    if cand.kind != "decision":
+        return None
+    return sel.DECISION_REASON + (f" ({', '.join(cand.askers)})" if cand.askers else "")
+
+
+def sender_hold_lines(d: "Dispatcher") -> list[str]:
+    """dry-run: the workers held for their sender's decision, from the last selection (decision-request D6)."""
+    return [f"Held (waits for the sender's decision): {hid} ({w['team']}) asked {w['sender']} at {w['since']}"
+            + ("" if w["configured"] else f" ({w['sender']} is not run by this dispatcher)")
+            for hid, asked in d._sender_waits.items() for w in asked]
+
+
+def sender_hold_status(cfg: config_mod.Config) -> list[str]:
+    """`status`: the workers held for their sender's decision, from the state file (decision-request D6)."""
+    try:
+        data = json.loads((cfg.run_dir / "state.json").read_text(encoding="utf-8"))
+        records = data.get("handovers") or {}
+        return [f"Held (waits for the sender's decision): {hid} ({', '.join(w.get('askers') or [rec.get('team')])}) "
+                f"asked {w.get('team')} at {w.get('since')}"
+                for hid, rec in records.items() if isinstance(w := rec.get("waiting_for_sender"), dict)]
+    except (OSError, ValueError, TypeError, AttributeError):
+        return []
+
+
 def step_parts(team: str, phase: str, step: str | None) -> list[str]:
     return [team, STEP_KIND.get(phase, phase)] + ([step] if step else [])
 
@@ -3513,6 +3602,8 @@ def status(config_arg: str | None) -> int:
             print(line)
         for line in goal_status(cfg):
             print(line)
+        for line in sender_hold_status(cfg):
+            print(line)
     return 2 if error else 0
 
 
@@ -3586,6 +3677,8 @@ def dry_run(d: Dispatcher) -> int:
     if answers:
         print("\nOwner answers are handled before any new candidate.")
     cands = [c for c in d.plan(held, dry=True) if c.handover not in escalating]
+    for line in sender_hold_lines(d):
+        print(line)
     if d.goal:
         print(f"Goal run: {d.goal.path} (at most {d.goal.max_sessions} sessions, {d.goal.max_hours:g} h); "
               f"the goal text is added to every prompt of {d.product_team()}.")
@@ -3607,6 +3700,7 @@ def dry_run(d: Dispatcher) -> int:
         print(f"  {c.recency}  {c.team:<20} {c.kind:<7} {c.phase:<8} {c.handover}  {c.title}")
     c = cands[0]
     print(f"\nWould start: {c.team} in {d.cfg.team(c.team).repo}, phase {c.phase}, handover {c.handover}"
+          + (f" ({decision_step(c)})" if c.kind == "decision" else "")
           + (f", resuming session {c.resume_session}" if c.resume_session else "")
           + (f" after its {c.timeout_resume.get('reason')}" if c.timeout_resume else ""))
     if d.cfg.parallel_sessions > 1:

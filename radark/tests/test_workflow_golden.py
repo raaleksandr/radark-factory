@@ -88,8 +88,17 @@ def test_openspec_prompts_unchanged():
     golden = json.loads(GOLDEN.read_text(encoding="utf-8"))
     now = render()
     assert sorted(now) == sorted(golden)
+    # the core-owned decision note of the work phases (worker-decision-request-gives-sender-turn D7) came later; it
+    # is not part of the profile's rendering, so it is taken out before the comparison
+    note = "\n\n" + prompts.decision_note(H)
     for key in golden:
-        assert now[key] == golden[key], key
+        text = now[key]
+        if key.startswith(("phase/propose", "phase/apply", "phase/act")):
+            assert text.count(note) == 1, key
+        elif key.startswith(("phase/review", "phase/archive")):
+            assert note not in text, key
+        text = text.replace(note, "")  # also in a resume that starts the next work phase
+        assert text == golden[key], key
 
 
 if __name__ == "__main__":  # regenerate only from the code before workflow profiles (task 1.1)
