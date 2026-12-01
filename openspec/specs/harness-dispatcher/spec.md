@@ -720,7 +720,7 @@ An item SHALL be held, not selected as work, while its team has an open handover
 - **THEN** HO-20261201-ab12 is selected as before, and sessions without progress count towards stalling it as before
 
 ### Requirement: Reporting a held item
-When an item starts being held the dispatcher SHALL print one console line naming the item, its team and each handover it waits for with the recipient and its state, and write a `waiting_for_handover` run-log event; a wait found through a delegation named in the item's events (not through a reference) SHALL be marked `delegated` in that line, in the run-log event, in `dry-run` and in `status`, as `<handover> (delegated, <recipient>, <state>)`. When the hold ends it SHALL print one line and write `wait_ended`. `dry-run` SHALL list every held item with the handovers it waits for.
+When an item starts being held the dispatcher SHALL print one console line naming the item, its team and each handover it waits for with the recipient and its state, and write a `waiting_for_handover` run-log event; a wait found through a delegation named in the item's events (not through a reference) SHALL be marked `delegated` in that line, in the run-log event, in `dry-run` and in `status`, as `<handover> (delegated, <recipient>, <state>)`. When the hold ends it SHALL print one line and write `wait_ended`. `dry-run` SHALL list every held item with its team and the handovers it waits for, also for an item the dispatcher has no record of yet (on a fresh run directory, or a delegated item no session ran for): its team is then the team in whose `action_required` list the item is, else its first recipient that is a configured team, and `?` only if neither is known. `dry-run`, `run --dry-run`, `plan` and `status` SHALL NOT fail on an item without a record and SHALL NOT create or change a record.
 
 #### Scenario: Hold starts and ends
 - **WHEN** HO-20261025-pq34 starts waiting for HO-20261025-mn12 and later `backend` finishes it
@@ -733,6 +733,10 @@ When an item starts being held the dispatcher SHALL print one console line namin
 #### Scenario: Delegated wait
 - **WHEN** HO-20261201-ab12 of `product` starts being held because its acknowledgement names HO-20261201-cd34, whose `app` part is pending
 - **THEN** the console shows one line saying HO-20261201-ab12 (`product`) waits for HO-20261201-cd34 (delegated, `app`, pending) and is not selected until it is finished, and `dry-run` shows the same wait
+
+#### Scenario: Delegated hold on a fresh run directory
+- **WHEN** the run directory has no state file, `product` acknowledged HO-20261201-ab12 naming HO-20261201-cd34 (to `app`, pending, created without a reference), and the owner runs `dry-run`
+- **THEN** it exits 0 and shows that HO-20261201-ab12 (`product`) waits for HO-20261201-cd34 (delegated, `app`, pending), and no state file is written
 
 ### Requirement: Asking the sender for a decision
 A worker SHALL ask the sender of a handover for a decision (acceptance of a part, a choice, an answer) with a `ho comment` on that handover whose first non-empty line starts with `Decision needed:` (case-insensitive; leading spaces and Markdown list, quote or emphasis marks ignored). Such a comment is a *decision request*; a comment without that first line is not, and SHALL NOT change the picking. A decision request SHALL stay open until the sender team records any event other than `seen` on the handover after it (a comment, a return, a close or another action); the worker's own `done` or `decline` ends its part as before. A handover a team sent to itself has no decision request. The prompts of the propose, apply (new and returned) and act phases SHALL tell the worker how to ask, that it then ends the session, and that a finished result is reported with `ho done` instead, the sender's review being the acceptance. The dispatcher reads decision requests from the events of `ho show --json`; no `ho` change is needed.
@@ -1075,7 +1079,7 @@ In a goal run the dispatcher SHALL pick goal-work candidates before other candid
 - **THEN** the dispatcher picks the newest candidate first, as before
 
 ### Requirement: Reporting paused work
-When the dispatcher skips an item because it is paused or held as wrapped-up work, the console SHALL show one line with the local time, the team, the handover ID and the reason (`paused by goal`, or `wrapped up by the owner, not goal work`), once per item until it has been runnable again, and the run log SHALL get a `goal_paused_skip` event with the team, the handover, the phase, the reason and the source of the pause. A goal check started because goal work is done SHALL say so on the console and in its `goal_check` event. The plan mode and dry-run SHALL leave paused and held items out of their steps and list them after the steps as paused, with their reason; `status` SHALL show them for a running goal run; the goal record SHALL hold the paused and goal-work lists, and the goal report SHALL list the items that were not run because they were paused.
+When the dispatcher skips an item because it is paused or held as wrapped-up work, the console SHALL show one line with the local time, the team, the handover ID and the reason (`paused by goal`, or `wrapped up by the owner, not goal work`), once per item until it has been runnable again, and the run log SHALL get a `goal_paused_skip` event with the team, the handover, the phase, the reason and the source of the pause. A goal check started because goal work is done SHALL say so on the console and in its `goal_check` event. The plan mode and dry-run SHALL leave paused and held items out of their steps and list them after the steps as paused, with their team and reason (for an item without a record, its team as for a held item without a record); `status` SHALL show them for a running goal run; the goal record SHALL hold the paused and goal-work lists, and the goal report SHALL list the items that were not run because they were paused.
 
 #### Scenario: Skip line
 - **WHEN** a goal run skips `app` `HO-20261130-cd34` because the goal file pauses it
@@ -1084,6 +1088,10 @@ When the dispatcher skips an item because it is paused or held as wrapped-up wor
 #### Scenario: Plan shows paused items
 - **WHEN** the owner asks for the plan of a goal run in which `HO-20261130-cd34` is paused
 - **THEN** no step names `HO-20261130-cd34`, and the plan lists it after the steps as paused by goal
+
+#### Scenario: Paused item without a record
+- **WHEN** a goal run's dry-run has `app`'s HO-20261130-cd34 paused by the goal file and no session has run for it yet
+- **THEN** the paused list names `app` and HO-20261130-cd34, not `?`, and the command exits 0
 
 ### Requirement: No active goal in a run without a goal
 In a run started without a goal, every session prompt of the product team (idle ask, review, act, triage consultation) SHALL state that no owner goal is active, that goals of earlier runs have ended and set no order of work, and that the next task is chosen by the team's usual task-choice rule. Prompts of a goal run and prompts of technical teams SHALL NOT carry this statement. A session resumed with a follow-up message (limit check, wrap-up, owner answer) SHALL NOT get it again.
@@ -2767,3 +2775,14 @@ The apply prompts (new and returned) and the act prompt of every workflow profil
 #### Scenario: Not in review
 - **WHEN** the dispatcher renders a review or archive prompt
 - **THEN** the prompt does not carry the delegation sentence
+
+### Requirement: Unexpected error of a command
+An exception that no command handles SHALL NOT end a `radark` command silently: the command SHALL print one line `radark: internal error in <command>: <exception type>: <message>` and the traceback to stderr, and exit with code 1. Errors the commands already report (configuration, `ho`, machine errors, interruption, argument errors) SHALL keep their messages and exit codes.
+
+#### Scenario: Crash of a read-only command
+- **WHEN** an unexpected exception occurs while `dry-run` runs
+- **THEN** stderr shows `radark: internal error in dry-run:` with the exception type and message, followed by the traceback, and the exit code is 1
+
+#### Scenario: Handled error unchanged
+- **WHEN** the configuration file is invalid
+- **THEN** the command prints its `Configuration error:` line and exits 2, as before
