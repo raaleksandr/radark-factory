@@ -573,6 +573,8 @@ GOAL_SCHEMA = {
         "reason": {"type": "string"},
         "done": {"type": "array", "items": {"type": "string"}},
         "left": {"type": "array", "items": {"type": "string"}},
+        "paused": {"type": "array", "items": {"type": "string"}},  # optional (paused-work D1)
+        "goal_work": {"type": "array", "items": {"type": "string"}},
     },
     "required": ["status", "reason", "done", "left"],
     "additionalProperties": False,
@@ -595,12 +597,40 @@ def guidance_notice(given: str, current: str) -> str:
 GOAL_ONLY_THIS_RUN = "Only this run's goal sets the order of work; goals of earlier runs have ended."  # D6
 
 
+def _ids_text(ids) -> str:
+    return ", ".join(ids) if ids else "(none)"
+
+
+def paused_block(paused: dict[str, str] | None, goal_work: list[str] | None, held: list[str] | None) -> str:
+    """What `paused` and `goal_work` mean, the current lists and the request for complete lists
+    (goal-run-keeps-paused-work-paused D7). paused: handover ID -> source (`goal file` or `goal check`)."""
+    paused = paused or {}
+    by_owner = [i for i, src in paused.items() if src == "goal file"]
+    by_check = [i for i, src in paused.items() if src != "goal file"]
+    return (
+        "Paused work and goal work: while this goal runs, the dispatcher starts or resumes no session for a paused "
+        "handover (no new phase, review, archive or resume), and it runs goal work before other work; when goal work "
+        "is done it asks you for a goal check before other work starts. The owner pauses items with a goal-file line "
+        "`Paused: <handover IDs>`; you set your own lists in the verdict: `paused` (handovers that must not run while "
+        "this goal runs, e.g. because the goal says to pause the other work) and `goal_work` (handovers that belong "
+        "to the goal, e.g. follow-ups between teams). Items the owner wrapped up are not resumed unless they are goal "
+        "work. A pause wins over a goal-work mention.\n"
+        f"- Paused by the goal file: {_ids_text(by_owner)}\n"
+        f"- Paused by your last verdict: {_ids_text(by_check)}\n"
+        f"- Goal work: {_ids_text(goal_work)}\n"
+        f"- Held because the owner wrapped them up (not goal work): {_ids_text(held)}\n"
+        "Return the complete `paused` and `goal_work` lists of full handover IDs in every verdict (an empty list "
+        "clears yours; the goal file's pauses stay until the owner removes the line).\n\n"
+    )
+
+
 def goal_check_prompt(goal: str, notice: str = "", running: list[dict] | None = None,
-                      finished: str = "closed handovers, archived OpenSpec changes") -> str:
-    """`finished`: the finished work of the profiles in use (`workflow.finished_words`, workflow-profiles D8)."""
+                      finished: str = "closed handovers, archived OpenSpec changes", pauses: str = "") -> str:
+    """`finished`: the finished work of the profiles in use (`workflow.finished_words`, workflow-profiles D8);
+    `pauses`: the `paused_block` of the run (paused-work D7)."""
     return _with_rule(
         _HUB + "Goal check: the owner started a goal run, and no team has work waiting now.\n\n"
-        + work_in_progress(running) + notice
+        + work_in_progress(running) + notice + pauses
         + "Compare the goal below with the hub (your handovers and their results), the backlog and what the "
         f"teams have finished so far ({finished}). " + GOAL_ONLY_THIS_RUN + " Then:\n"
         "- if goal work is left that a team can do without the owner, hand over the next piece through the hub "
@@ -613,7 +643,8 @@ def goal_check_prompt(goal: str, notice: str = "", running: list[dict] | None = 
         "over or goal work is still in progress; `blocked` when what is left cannot go on without the owner "
         "(a decision on pricing, spending, legal or credentials, or an escalation waiting for an answer). "
         "`reason`: one or two sentences. `done`: what is finished, with evidence (closed handover IDs, archived "
-        "change names). `left`: what is still to do or blocked, each with why.",
+        "change names). `left`: what is still to do or blocked, each with why."
+        + (" `paused` and `goal_work`: the complete lists, as above." if pauses else ""),
         goal,
     )
 

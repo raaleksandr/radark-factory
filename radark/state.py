@@ -122,6 +122,15 @@ class GoalRun:
     status: str = "running"
     result: dict | None = None
     ended: str | None = None  # local ISO time the run ended (goal-ends-with-run D2)
+    # paused work (goal-run-keeps-paused-work-paused D1, D5, D6)
+    product_paused: list = field(default_factory=list)  # the latest valid verdict's `paused` list
+    product_goal_work: list = field(default_factory=list)  # the latest valid verdict's `goal_work` list
+    goal_work_ended: str | None = None  # UTC time a goal-work session last ended
+    checked_at: str | None = None  # UTC time the last goal check started
+    paused: dict = field(default_factory=dict)  # handover ID -> source, as last computed (goal.json)
+    goal_work: list = field(default_factory=list)  # goal-work handover IDs, as last computed (goal.json)
+    noticed: set = field(default_factory=set)  # skipped items whose console line is shown
+    skipped: dict = field(default_factory=dict)  # handover ID -> {team, phase, reason}: not run, for the report
 
     def __post_init__(self):
         self.given_text = self.given_text or self.text
@@ -139,6 +148,8 @@ class GoalRun:
                 "slept_s": round(self.slept_s),
                 "empty_continues": self.empty_continues, "guidance_pending": self.pending, "given_text": self.given_text,
                 "last_verdict": self.last_verdict, "last_verdict_at": self.verdict_at, "result": self.result,
+                "paused": self.paused, "goal_work": self.goal_work, "product_paused": self.product_paused,
+                "product_goal_work": self.product_goal_work,
                 **({"ended": self.ended} if self.ended else {}), "pid": os.getpid()}
 
 

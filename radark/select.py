@@ -1,7 +1,31 @@
 """Pick the next work item from a hub snapshot and the state (design D5). Pure functions only."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
+
+# a full handover ID as `ho` prints it (goal-run-keeps-paused-work-paused D1); short IDs are not resolved
+HANDOVER_ID = re.compile(r"(?<![A-Za-z0-9-])[A-Za-z]+-\d{8}-[a-z0-9]{4,}(?![A-Za-z0-9-])")
+PAUSED_LINE = re.compile(r"^\s*(?:[-*]\s*)*paused:", re.IGNORECASE)
+PAUSED_REASON = "paused by goal"
+WRAPPED_REASON = "wrapped up by the owner, not goal work"
+
+
+def handover_ids(text: str) -> list[str]:
+    """The full handover IDs in `text`, in order, without repeats."""
+    return list(dict.fromkeys(HANDOVER_ID.findall(text or "")))
+
+
+def paused_ids(goal: str) -> list[str]:
+    """IDs on the goal file's `Paused:` lines (after optional `-` / `*` list marks, any case) (D1)."""
+    return list(dict.fromkeys(i for line in (goal or "").splitlines() if PAUSED_LINE.match(line)
+                              for i in handover_ids(line)))
+
+
+def goal_text_ids(goal: str) -> list[str]:
+    """IDs the goal text names outside its `Paused:` lines: goal work (D2)."""
+    return list(dict.fromkeys(i for line in (goal or "").splitlines() if not PAUSED_LINE.match(line)
+                              for i in handover_ids(line)))
 
 
 @dataclass
@@ -18,6 +42,7 @@ class Candidate:
     expects: str | None = None
     resume_session: str | None = None
     timeout_resume: dict | None = None  # the record's resume_after_timeout this candidate uses (design T4)
+    goal_work: bool = False  # in a goal run: the item is goal work, picked before other work (paused-work D5)
 
 
 def latest_activity(show: dict) -> str:
@@ -130,13 +155,25 @@ def work_phase(kind: str, item: dict, rec: dict | None, phases: tuple[str, ...] 
 
 def candidates(teams: list[tuple[str, str]], inboxes: dict[str, dict], shows: dict[str, dict],
                records: dict[str, dict], held: dict[str, list] | None = None,
-               phases: dict[str, tuple[str, ...]] | None = None) -> list[Candidate]:
+               phases: dict[str, tuple[str, ...]] | None = None, skip=None,
+               skipped: list[Candidate] | None = None) -> list[Candidate]:
     """teams: (id, kind) in configuration order; inboxes: team -> `ho inbox --json`;
     phases: team -> the work phases of its workflow profile (default: propose, apply, archive); a team without an
     archive phase gets no archive candidate (workflow-profiles D6);
     shows: handover ID -> `ho show --json`; records: state records by handover ID;
     held: items waiting for a handover's result (`held_items`), not offered as work (design H4); exceptions: a return
-    by the sender releases a held item for one session per return (no-loop N1), and a cut session resumes once."""
+    by the sender releases a held item for one session per return (no-loop N1), and a cut session resumes once;
+    skip: handover IDs paused in a goal run, which yield no candidate of any kind (paused-work D3); the candidates
+    they would have yielded are appended to `skipped` when given."""
+    found = _candidates(teams, inboxes, shows, records, held, phases)
+    if not skip:
+        return found
+    if skipped is not None:
+        skipped.extend(c for c in found if c.handover in skip)
+    return [c for c in found if c.handover not in skip]
+
+
+def _candidates(teams, inboxes, shows, records, held, phases) -> list[Candidate]:
     kinds = dict(teams)
     order = {tid: i for i, (tid, _) in enumerate(teams)}
     links = escalation_links(records)
@@ -209,5 +246,7 @@ def pick_free(cands: list[Candidate], busy_repos: set[str], busy_handovers: set[
 
 
 def ordered(cands: list[Candidate]) -> list[Candidate]:
+    """Newest first, ties in team order; goal work before other work (only set in a goal run, paused-work D5)."""
     by_team = sorted(cands, key=lambda c: (c.team_index, c.handover))
-    return sorted(by_team, key=lambda c: c.recency, reverse=True)  # stable: ties keep team order
+    newest = sorted(by_team, key=lambda c: c.recency, reverse=True)  # stable: ties keep team order
+    return sorted(newest, key=lambda c: not c.goal_work)  # stable: each group keeps its order

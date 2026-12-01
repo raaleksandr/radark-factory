@@ -535,6 +535,32 @@ any session.
   and the results, hand over the next goal item (one item per handover) or report the goal met or blocked. Verdict
   (`--json-schema`): `{status: complete | continue | blocked, reason, done: [..], left: [..]}`; `done` names the
   evidence (closed handovers, archived changes). A missing or malformed verdict counts as `continue` without new work.
+- **Paused work and goal work.** A goal run starts or resumes **no session** for a *paused* handover while the goal
+  runs: no new phase, review or archive, no resume after a time limit, an interruption, a wrap-up or a sleep, no
+  denial retry, and no resume with an owner answer (the answer is kept and delivered by a later run, or once the
+  pause is removed). A session already running when the pause appears is not cut; no step of the item follows it.
+  Two ways to pause, both plain text:
+  - you write a line `Paused: <full handover IDs>` in the goal file (after an optional `-` or `*` list mark, any
+    case), e.g. `Paused: HO-20261130-cd34, HO-20261129-ef56`, or append one during the run with
+    `python -m radark note "Paused: HO-20261130-cd34"`; deleting the line removes the pause before the next step;
+  - the product team returns the optional lists `paused` and `goal_work` (handover IDs) in its goal-check verdict;
+    the latest valid verdict replaces its earlier lists, a verdict without a list keeps it.
+
+  Short IDs are not resolved. An item is **goal work** when its ID appears in the goal text outside `Paused:` lines,
+  is in the verdict's `goal_work` list or in one of its `done` / `left` elements, or is a handover the product team
+  sent during the run; a pause wins over every mention. An item the owner **wrapped up** (`wrap-up`, in this or an
+  earlier run) is not resumed in a goal run unless it is goal work (a run without a goal resumes it as before).
+  Goal-work candidates are picked before other candidates (each group in the usual order); when a goal-work session
+  has ended since the last goal check and no goal-work candidate is left, the next step is a goal check, before any
+  other work (`    goal work done: goal check before other work`, `goal_check` with `cause: "goal_work_done"`), so a
+  `complete` verdict ends the run without starting other work; `continue` lets the other candidates run. Paused items
+  are no candidates, so a goal check also runs when only paused work is left. Each skipped item gets one console line
+  `HH:MM  skip app HO-… (apply): paused by goal` (or `wrapped up by the owner, not goal work`) and one
+  `goal_paused_skip` event (team, handover, phase, reason, source `goal file` / `goal check` / `wrap-up`), again only
+  after it was runnable in between. The goal-check prompt lists the paused, goal-work and held items and asks for the
+  complete lists; `goal.json` records `paused` (ID → source) and `goal_work`; `plan --goal` and `run --dry-run
+  --goal` list them under `Paused by goal:` instead of as steps; `status` shows them for a running goal run; the
+  report has a `Paused (not run)` section. Nothing of this applies without a goal file.
 - The goal text is added to every product-team prompt (act, review, triage consultation, goal check) before the
   standing rule; technical prompts are unchanged (they get the goal through the product team's handovers).
 - **Steering:** edit the goal file or run `python -m radark note "<text>"` from a second console (it appends
@@ -792,7 +818,8 @@ escalation.
   and at its last deadline the session is asked to wrap up instead of being cut (see **Wrap-up**). The outcome of a
   cut session is `error`. If it made progress, the
   item's next session resumes it once with a "stopped by a time limit, check `git status` and continue" message
-  (fresh phase session if the resume fails); without progress the next session starts fresh.
+  (fresh phase session if the resume fails); without progress the next session starts fresh. In a goal run no
+  resume happens for a paused item, nor for a wrapped-up item that is not goal work (see [Goal run](#goal-run)).
   So that a long command or background wait is not cut silently, every session (new and resumed) carries a
   **long-wait rule** in its system prompt, next to the standing rule: never wait silently longer than a check
   interval, check the progress of a long command or background task at least once per interval (latest output, a
@@ -864,7 +891,8 @@ escalation.
   wrap-up sessions are left alone. Its outcome is kept when it ended normally with its phase complete, or in a usage
   limit or an owner wait; otherwise the step is `interrupted` with the cause `owner_wrap_up` (`→ interrupted, owner
   wrap-up`; not an error, not "no progress"; a question from it is not triaged) and the item's next session, in a
-  later run, resumes it in its own context. Console: `Wrap-up requested (14:05): no new step starts; asking 2
+  later run, resumes it in its own context — in a goal run only when the item is goal work (see
+  [Goal run](#goal-run)). Console: `Wrap-up requested (14:05): no new step starts; asking 2
   running sessions to wrap up after the current tool call: app HO-…, backend HO-…`, `app HO-…: wrap-up request
   delivered after Bash; wrapping up within 15 min`, `Wrap-up done: 2 sessions ended (app HO-… interrupted, backend
   HO-… finished); exiting.`
@@ -1015,7 +1043,8 @@ checks_used), `limit_check` (team, check_team, handover, session, check_session,
 resets_at), `usage_wait` (window, utilization, resets_at, until, minutes, cause `threshold | limit_hit`; once per
 wait), `usage_resume` (window, cause), `keep_awake_setting` (mode `on | until | range`, text, until, start, end), `keep_awake` (on, at), `idle_ask` (team, cause `hub | retry | regular | time`, blocked), `idle_verdict`, `idle_verdict_invalid`, `idle_regular_limit` (team, streak), `idle_escalation_skipped` (team, items), `ended_goal_notice` (team, key, session, outcome, counted), `goal_start` (path, goal, hash,
 max_sessions, max_hours), `goal_guidance_carried` (path, recovered `stored | hash | unknown`, added_chars),
-`goal_check` (team, guidance_changed), `goal_verdict` (status, reason, done, left),
+`goal_check` (team, guidance_changed, cause `goal_work_done` when goal work is done), `goal_verdict` (status,
+reason, done, left, and `paused` / `goal_work` when given), `goal_paused_skip` (team, handover, phase, reason, source),
 `goal_verdict_invalid`, `goal_updated` (path, hash, diff_chars), `goal_unreadable` (path), `goal_result` (status
 `complete | blocked | stalled | stopped | limit`, reason, done, left, escalated, unescalated_denials, handovers, sessions, duration_s in awake time, slept_s),
 `run_until` (until, strict), `run_until_reached` (until), `end_time_passed` (until, sessions_running),

@@ -33,6 +33,7 @@ class Forecast:
     steps: list[Step] = field(default_factory=list)
     stop: str | None = None  # why it ended before the requested number of steps
     notes: list[str] = field(default_factory=list)  # e.g. "HO-... waits for owner"
+    paused: list[tuple[str, str, str, str]] = field(default_factory=list)  # (team, ID, title, reason), not steps
 
 
 def ts(t: dt.datetime) -> str:
@@ -57,16 +58,27 @@ def start_time(now: str, inboxes: dict, shows: dict) -> dt.datetime:
 def simulate(teams: list[tuple[str, str]], inboxes: dict[str, dict], shows: dict[str, dict],
              records: dict[str, dict], held: dict[str, list] | None, steps: int, now: str, *,
              goal: bool = False, idle_ask: bool = False, product: str | None = None,
-             skip: set[str] = frozenset(), phases: dict[str, tuple[str, ...]] | None = None) -> Forecast:
+             skip: set[str] = frozenset(), phases: dict[str, tuple[str, ...]] | None = None,
+             paused: dict[str, str] | None = None, goal_work: set[str] = frozenset()) -> Forecast:
     """The next `steps` steps of a run on this snapshot; `skip`: items the next loop would escalate (as in dry-run);
-    `phases`: team -> its workflow profile's work phases (workflow-profiles D6). The inputs are not changed."""
+    `phases`: team -> its workflow profile's work phases (workflow-profiles D6); `paused`: handover ID -> reason for
+    the items a goal run gives no session, listed apart instead of as steps, and `goal_work`: the goal run's goal work,
+    picked first (goal-run-keeps-paused-work-paused D5, D6). The inputs are not changed."""
     inboxes, shows, records = copy.deepcopy(inboxes), copy.deepcopy(shows), copy.deepcopy(records)
     held = copy.deepcopy(held or {})
     t = start_time(now, inboxes, shows)
     out = Forecast()
     kinds = dict(teams)
     while len(out.steps) < steps:
-        cands = [c for c in sel.ordered(sel.candidates(teams, inboxes, shows, records, held, phases)) if c.handover not in skip]
+        left_out: list[sel.Candidate] = []
+        found = sel.candidates(teams, inboxes, shows, records, held, phases, skip=paused, skipped=left_out)
+        for c in found:
+            c.goal_work = c.handover in goal_work
+        for c in left_out:
+            if c.handover not in {p[1] for p in out.paused}:
+                out.paused.append((c.team, c.handover, c.title or shows.get(c.handover, {}).get("title", ""),
+                                   paused[c.handover]))
+        cands = [c for c in sel.ordered(found) if c.handover not in skip]
         if not cands:
             if goal:
                 out.steps.append(Step(product or "product team", "goal check", None, "", "a verdict"))
