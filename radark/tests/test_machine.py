@@ -63,7 +63,7 @@ def dispatcher(cfg, home: Path, lines=None, enter: bool = True) -> Dispatcher:
 
 
 HOLD = """
-import json, sys, time
+import json, os, sys, time
 sys.path.insert(0, sys.argv[3])
 from pathlib import Path
 from radark.machine import FileLock, record_path, write_record
@@ -72,16 +72,24 @@ lock = FileLock(p)
 assert lock.acquire(10)
 if sys.argv[2]:
     write_record(record_path(p), json.loads(sys.argv[2]))
-print("ready", flush=True)
+print("ready", os.getpid(), flush=True)
 time.sleep(300)
 """
 
 
 def hold_in_child(path: Path, record: dict | None = None) -> subprocess.Popen:
     """A process that holds the OS lock on `path` (and wrote its record) until it is killed."""
-    proc = subprocess.Popen([sys.executable, "-c", HOLD, str(path), json.dumps(record) if record else "", str(ROOT)],
+    # The base interpreter, not sys.executable: under a Windows venv sys.executable is a launcher that runs the base
+    # interpreter as its child, so killing and waiting for the launcher would not wait for the lock holder.
+    python = getattr(sys, "_base_executable", None) or sys.executable
+    proc = subprocess.Popen([python, "-c", HOLD, str(path), json.dumps(record) if record else "", str(ROOT)],
                             stdout=subprocess.PIPE, text=True)
-    assert proc.stdout.readline().strip() == "ready"
+    word, _, pid = proc.stdout.readline().strip().partition(" ")
+    if word != "ready" or pid != str(proc.pid):
+        kill(proc)
+    assert word == "ready"
+    assert pid == str(proc.pid), (f"the lock holder (pid {pid}) is not the started process (pid {proc.pid}); "
+                                  f"a launcher runs in between: {python}")
     return proc
 
 
