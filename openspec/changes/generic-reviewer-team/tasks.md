@@ -74,7 +74,7 @@
       `$HO_HUB/AGENTS.md` §10, reported in the result
 - [x] 7.2 Sandbox check: `make_sandbox.py <dir> --reviewer`, a second reviewer added by hand, `dry-run` shows both with
       their focus sources
-- [ ] 7.3 Commit locally (no push, tag, release or reinstall); `ho done HO-20261202-vhaw -m "<summary, adjusted tests,
+- [x] 7.3 Commit locally (no push, tag, release or reinstall); `ho done HO-20261202-vhaw -m "<summary, adjusted tests,
       assumptions of design G1–G3>"`, then `ho sync`
 
 ## Implementation notes (apply)
