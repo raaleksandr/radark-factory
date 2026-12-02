@@ -157,8 +157,15 @@ def session_env(base: dict, cfg: Config, team: str, handover: str | None, sessio
         if readonly:
             env["HARNESS_READONLY"] = os.pathsep.join(str(p) for p in readonly)
             env["HARNESS_KIND"] = "reviewer"
+            t = cfg.team(team)  # reviewer-readonly-mode M4: the reviewer's own mode and allow list
+            env["HARNESS_READONLY_MODE"] = t.readonly_mode
+            if t.readonly_mode == "checks":
+                env["HARNESS_READONLY_ALLOW"] = json.dumps(list(t.readonly_allow))
+            else:
+                env.pop("HARNESS_READONLY_ALLOW", None)
         else:
-            env.pop("HARNESS_READONLY", None)
+            for key in ("HARNESS_READONLY", "HARNESS_READONLY_MODE", "HARNESS_READONLY_ALLOW"):
+                env.pop(key, None)
         env.update({k: str(temp_dir) for k in TEMP_VARS})
     return env
 

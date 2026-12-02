@@ -185,6 +185,8 @@ repo = {toml_str(qa)}
 kind = "reviewer"
 reviews = ["app"]      # an independent read-only review of every finished task of app
 review_focus_file = "qa-focus.md"   # what qa checks (generic-reviewer-team); relative to this file
+# readonly = "checks"                # default "strict"; "checks" also allows the commands below in app's repository
+# readonly_allow = ["git fsck --no-progress"]
 """ if qa else ""
     if qa:
         (root / "qa-focus.md").write_text(QA_FOCUS, encoding="utf-8")

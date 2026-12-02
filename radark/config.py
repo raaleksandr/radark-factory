@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import tomllib
@@ -49,6 +50,8 @@ class Team:
     review_focus_file: Path | None = None  # a reviewer: the focus file, resolved against the configuration file
     review_focus_name: str | None = None  # the focus file as written in the configuration, for display
     review_focus_loaded: str | None = None  # the focus file's text read at load: the fallback of a failed re-read
+    readonly_mode: str = "strict"  # a reviewer: "strict" or "checks" (reviewer-readonly-mode M1)
+    readonly_allow: tuple[str, ...] = ()  # a reviewer in checks mode: command prefixes allowed in place (M1, M2)
 
 
 @dataclass
@@ -258,7 +261,7 @@ def load(path: str | Path, legacy_note: str | None = None) -> Config:
         if profile is not None and (not isinstance(profile, str) or not profile):
             raise ConfigError(f"team '{tid}': profile must be a workflow profile name, not {profile!r}")
         teams.append(Team(tid, repo, kind, profile or "", *_review_keys(t, tid, kind),
-                          *_focus_keys(t, tid, kind, base)))
+                          *_focus_keys(t, tid, kind, base), *_readonly_keys(t, tid, kind)))
 
     _check_reviews(teams)
 
@@ -405,6 +408,54 @@ def _focus_keys(t: dict, tid: str, kind: str, base: Path) -> tuple[str | None, P
     return None, None, None, None
 
 
+READONLY_MODES = ("strict", "checks")
+ALLOW_FORBIDDEN = (";", "&", "|", "<", ">", "`", "$(", "\n", "\r")
+
+
+def _readonly_keys(t: dict, tid: str, kind: str) -> tuple[str, tuple[str, ...]]:
+    """`readonly` and `readonly_allow` of a reviewer entry (reviewer-readonly-mode M1): missing means strict;
+    checks needs a non-empty list of plain command prefixes; strict takes no list."""
+    for key in ("readonly", "readonly_allow"):
+        if key in t and kind != "reviewer":
+            raise ConfigError(f"team '{tid}': {key} is a setting of a reviewer team (kind = \"reviewer\"), "
+                              f"not of a {kind} team")
+    mode = t.get("readonly", "strict")
+    if mode not in READONLY_MODES:
+        raise ConfigError(f"team '{tid}': readonly must be \"strict\" or \"checks\", not {mode!r}")
+    if "readonly_allow" not in t:
+        if mode == "checks":
+            raise ConfigError(f"team '{tid}': readonly = \"checks\" needs readonly_allow, a non-empty list of "
+                              "commands the reviewer may run in the reviewed repository")
+        return mode, ()
+    if mode != "checks":
+        raise ConfigError(f"team '{tid}': readonly_allow is only valid with readonly = \"checks\" (the strict mode "
+                          "allows no extra command)")
+    allow = t["readonly_allow"]
+    if not isinstance(allow, list) or not allow:
+        raise ConfigError(f"team '{tid}': readonly_allow must be a non-empty list of command prefixes, not {allow!r}")
+    for entry in allow:
+        if not isinstance(entry, str) or not entry.strip():
+            raise ConfigError(f"team '{tid}': readonly_allow entries must be non-empty strings, not {entry!r}")
+        bad = next((op for op in ALLOW_FORBIDDEN if op in entry), None)
+        if bad is not None:
+            raise ConfigError(f"team '{tid}': readonly_allow entry {entry!r} contains the shell operator "
+                              f"{bad!r}; an entry is one plain command prefix")
+        try:
+            words = shlex.split(entry, posix=False)
+        except ValueError:
+            words = None
+        if not words or any(not w.strip("'\"") for w in words):
+            raise ConfigError(f"team '{tid}': readonly_allow entry {entry!r} has an empty or unbalanced word")
+    return mode, tuple(dict.fromkeys(e.strip() for e in allow))
+
+
+def readonly_label(team: Team) -> str:
+    """`readonly: strict` or `readonly: checks, 2 allowed` (reviewer-readonly-mode M6)."""
+    if team.readonly_mode == "checks":
+        return f"readonly: checks, {len(team.readonly_allow)} allowed"
+    return "readonly: strict"
+
+
 def _check_reviews(teams: list[Team]) -> None:
     """Every reviewed team is a configured technical team; several reviewers per team are allowed (G3)."""
     kinds = {t.id: t.kind for t in teams}
@@ -475,8 +526,9 @@ def review_notes(cfg: Config) -> list[str]:
 
 
 def review_lines(cfg: Config) -> list[str]:
-    """`Review: app -> qa (focus: qa-focus.md, up to 3 rounds), security (focus: inline, up to 2 rounds)` per
-    reviewed team, for `check`, the start summary and dry-run (generic-reviewer-team G4)."""
+    """`Review: app -> qa (focus: qa-focus.md, up to 3 rounds, readonly: checks, 2 allowed), security (focus: inline,
+    up to 2 rounds, readonly: strict)` per reviewed team, for `check`, the start summary and dry-run
+    (generic-reviewer-team G4, reviewer-readonly-mode M6)."""
     lines = []
     for worker, reviewers in cfg.review_map().items():
         parts = []
@@ -484,7 +536,7 @@ def review_lines(cfg: Config) -> list[str]:
             t = cfg.team(rid)
             src = focus_source(cfg, t)
             rounds = f"up to {t.review_rounds} round{'' if t.review_rounds == 1 else 's'}"
-            parts.append(f"{rid} ({f'focus: {src}' if src else 'no focus'}, {rounds})")
+            parts.append(f"{rid} ({f'focus: {src}' if src else 'no focus'}, {rounds}, {readonly_label(t)})")
         lines.append(f"Review: {worker} -> {', '.join(parts)}")
     return lines
 

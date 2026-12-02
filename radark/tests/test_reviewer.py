@@ -42,7 +42,7 @@ def test_valid_reviewer_config(renv):
     assert cfg.review_map() == {"app": ["qa"]}
     assert cfg.readonly_repos("qa") == [cfg.team("app").repo] and cfg.readonly_repos("app") == []
     text = config_mod.summary(cfg, "9.9.9")
-    assert "reviewer" in text and "(reviews app)" in text and "Review: app -> qa (no focus, up to 3 rounds)" in text
+    assert "reviewer" in text and "(reviews app)" in text and "Review: app -> qa (no focus, up to 3 rounds, readonly: strict)" in text
 
 
 @pytest.mark.parametrize("reviews, extra, message", [
@@ -80,7 +80,7 @@ def test_review_keys_on_other_kinds_and_two_reviewers(tmp_path):  # two reviewer
 def test_check_command_shows_the_review_cycle(renv, capsys):
     assert main(["--config", str(renv.config_path), "check"]) == 0
     out = capsys.readouterr().out
-    assert "Configuration OK" in out and "(reviews app)" in out and "Review: app -> qa (no focus, up to 3 rounds)" in out
+    assert "Configuration OK" in out and "(reviews app)" in out and "Review: app -> qa (no focus, up to 3 rounds, readonly: strict)" in out
     assert renv.ho_calls() == []  # no hub
 
 
@@ -449,7 +449,7 @@ def test_dry_run_and_plan_show_the_review_step(renv, capsys):
     capsys.readouterr()
     assert main(["--config", str(renv.config_path), "dry-run"]) == 0
     out = capsys.readouterr().out
-    assert "Review: app -> qa (no focus, up to 3 rounds)" in out
+    assert "Review: app -> qa (no focus, up to 3 rounds, readonly: strict)" in out
     assert f"Held (waits for the reviewer's verdict): {H} (app) waits for the reviewer's verdict (qa, missing)" in out
     assert requests_sent(renv) == []  # a dry run sends nothing
     assert main(["--config", str(renv.config_path), "plan", "--steps", "2"]) == 0
@@ -535,7 +535,7 @@ def test_focus_from_a_profile_template_and_the_team_key_first(tmp_path):
     values = prompts.template_values(verdict_cand(), cfg.profile_of("qa"))
     assert config_mod.review_focus(cfg, "qa", values) == ("Check qa's change for HO-20261202-rq01.", "profile openspec")
     assert config_mod.review_focus(cfg, "security", values) == (SEC_FOCUS, "inline")  # team key before template
-    assert "qa (focus: profile openspec, up to 3 rounds)" in config_mod.review_lines(cfg)[0]
+    assert "qa (focus: profile openspec, up to 3 rounds, readonly: strict)" in config_mod.review_lines(cfg)[0]
     assert config_mod.review_notes(cfg) == []
 
 
@@ -584,7 +584,10 @@ def test_engine_texts_name_no_subject_of_review():
     one = prompts.review_return_body([{"reviewer": "r1", "round": 1, "reasons": "Fix it."}])
     two = prompts.review_return_body([{"reviewer": "r1", "round": 1, "reasons": "A."},
                                       {"reviewer": "r2", "round": 2, "reasons": "B."}])
-    for t in (text, body, one, two, prompts.READONLY_RULES, prompts.VERDICT_FORMAT_REMINDER):
+    for t in (text, body, one, two, prompts.readonly_rules(),
+              prompts.readonly_rules(config_mod.Team("qa", None, "reviewer", readonly_mode="checks",
+                                                     readonly_allow=("make drift-summary",))),
+              prompts.VERDICT_FORMAT_REMINDER):
         assert subject_words(t) == [], t
     assert "reviewers r1, r2" in two and "Reviewer r2 (round 2):\n> B." in two
 
@@ -800,7 +803,8 @@ def test_rb044_review_state_is_read_as_one_reviewers():
 
 # ---- 5.5 reporting and prediction
 
-LINE2 = "Review: app -> qa (focus: qa-focus.md, up to 3 rounds), security (focus: inline, up to 2 rounds)"
+LINE2 = ("Review: app -> qa (focus: qa-focus.md, up to 3 rounds, readonly: strict), security (focus: inline, up to 2 "
+         "rounds, readonly: strict)")
 
 
 def test_check_dry_run_and_start_summary_show_every_reviewer(two, capsys):
@@ -830,3 +834,157 @@ def test_forecast_predicts_one_verdict_step_per_reviewer():
     assert sorted(x[0] for x in steps[1:3]) == ["qa", "security"] and {x[1] for x in steps[1:3]} == {"verdict"}
     assert steps[1][2].startswith("accepted; waits for ") and steps[2][2] == "accepted; product reviews"
     assert steps[3] == ("product", "review", "accepted and closed")
+
+
+# ==== read-only mode per reviewer (change reviewer-readonly-mode)
+
+import sys
+from pathlib import Path
+
+from radark import runner
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "hooks"))
+import guard  # noqa: E402  (a plain script module, as in test_guard)
+
+LEDGER = "python tools/ledger.py --check"
+QA_CHECKS = ['readonly = "checks"', f'readonly_allow = ["{LEDGER}", "make drift-summary", "{LEDGER}"]']
+
+
+# ---- 5.1 configuration
+
+def test_readonly_mode_default_and_checks(tmp_path):
+    cfg = config_mod.load(team_config(tmp_path, TEAMS2, {"qa": QA_CHECKS, "security": ['readonly = "strict"']}))
+    qa, sec = cfg.team("qa"), cfg.team("security")
+    assert (qa.readonly_mode, qa.readonly_allow) == ("checks", (LEDGER, "make drift-summary"))  # duplicate dropped
+    assert (sec.readonly_mode, sec.readonly_allow) == ("strict", ())
+    (tmp_path / "b").mkdir()
+    cfg = config_mod.load(team_config(tmp_path / "b", TEAMS))
+    assert (cfg.team("qa").readonly_mode, cfg.team("qa").readonly_allow) == ("strict", ())
+
+
+@pytest.mark.parametrize("extras, message", [
+    ({"app": ['readonly = "strict"']}, "team 'app': readonly is a setting of a reviewer team"),
+    ({"product": ['readonly_allow = ["make x"]']}, "team 'product': readonly_allow is a setting of a reviewer team"),
+    ({"qa": ['readonly = "off"']}, "team 'qa': readonly must be \"strict\" or \"checks\""),
+    ({"qa": ['readonly = true']}, "team 'qa': readonly must be \"strict\" or \"checks\""),
+    ({"qa": ['readonly = "checks"']}, "team 'qa': readonly = \"checks\" needs readonly_allow"),
+    ({"qa": ['readonly = "checks"', "readonly_allow = []"]}, "team 'qa': readonly_allow must be a non-empty list"),
+    ({"qa": ['readonly = "checks"', 'readonly_allow = "make x"']}, "team 'qa': readonly_allow must be a non-empty list"),
+    ({"qa": ['readonly_allow = ["make x"]']}, "team 'qa': readonly_allow is only valid with readonly = \"checks\""),
+    ({"qa": ['readonly = "strict"', 'readonly_allow = ["make x"]']}, "only valid with readonly = \"checks\""),
+    ({"qa": ['readonly = "checks"', 'readonly_allow = [" "]']}, "readonly_allow entries must be non-empty strings"),
+    ({"qa": ['readonly = "checks"', "readonly_allow = [3]"]}, "readonly_allow entries must be non-empty strings"),
+    ({"qa": ['readonly = "checks"', 'readonly_allow = ["make x; rm -rf y"]']}, "contains the shell operator ';'"),
+    ({"qa": ['readonly = "checks"', 'readonly_allow = ["make x && y"]']}, "contains the shell operator '&'"),
+    ({"qa": ['readonly = "checks"', 'readonly_allow = ["make x | tee y"]']}, "contains the shell operator '|'"),
+    ({"qa": ['readonly = "checks"', 'readonly_allow = ["make x > y"]']}, "contains the shell operator '>'"),
+    ({"qa": ['readonly = "checks"', 'readonly_allow = ["make < y"]']}, "contains the shell operator '<'"),
+    ({"qa": ['readonly = "checks"', 'readonly_allow = ["make `y`"]']}, "contains the shell operator '`'"),
+    ({"qa": ['readonly = "checks"', 'readonly_allow = ["make $(y)"]']}, "contains the shell operator '$('"),
+    ({"qa": ['readonly = "checks"', "readonly_allow = ['''make\nx''']"]}, "contains the shell operator"),
+    ({"qa": ['readonly = "checks"', "readonly_allow = ['make \"\"']"]}, "has an empty or unbalanced word"),
+])
+def test_readonly_config_errors(tmp_path, extras, message, capsys):
+    path = team_config(tmp_path, TEAMS, extras)
+    with pytest.raises(config_mod.ConfigError, match=re.escape(message)):
+        config_mod.load(path)
+    assert main(["--config", str(path), "check"]) == 2
+    assert message in capsys.readouterr().err
+    assert main(["--config", str(path), "dry-run"]) == 2
+    assert message in capsys.readouterr().err
+
+
+# ---- 5.4 the before/after comparison in checks mode
+
+def test_checks_reviewer_changing_the_reviewed_repository_voids_the_verdict(env):
+    env.config_path = team_config(env.root, TEAMS, {"qa": QA_CHECKS})
+    app = env.cfg().team("app").repo
+    git(app, "init", "-q")
+    git(app, "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "base")
+    d, lines = setup(env)
+    d.review_step()
+    [r1] = requests_sent(env)
+    write = {"cmd": ["python", "-c", f"open(r'{app / 'ledger.out'}', 'w').write('x')"]}
+    env.set_claude({"qa": [{"steps": [START, write, respond(r1["id"], "Verdict: accepted\nok")],
+                            "result": {"result": "x"}}]})
+    d.loop(once=True)
+    [call] = env.claude_calls()
+    assert call["env"]["HARNESS_READONLY_MODE"] == "checks"
+    [v] = log_events(env, "readonly_violation")
+    assert v["handover"] == r1["id"] and d.state.get(r1["id"])["flags"]["escalated"]
+    d._sent_scan = None
+    d.review_step()
+    assert [e for e in hub(env)[f"show:{H}"]["events"] if e["action"] == "comment"] == []  # verdict not processed
+    assert any("changed the reviewed repository" in x for x in lines)
+
+
+# ---- 5.5 two reviewers with different modes
+
+LINE_MODES = ("Review: app -> qa (focus: qa-focus.md, up to 3 rounds, readonly: checks, 2 allowed), security (focus: "
+              "inline, up to 3 rounds, readonly: strict)")
+
+
+@pytest.fixture
+def modes(env):
+    (env.root / "qa-focus.md").write_text(QA_FOCUS + "\n", encoding="utf-8")
+    env.config_path = team_config(env.root, TEAMS2, {"qa": ['review_focus_file = "qa-focus.md"', *QA_CHECKS],
+                                                      "security": [f'review_focus = "{SEC_FOCUS}"']})
+    return env
+
+
+def test_two_reviewers_with_different_read_only_modes(modes, capsys):
+    cfg = modes.cfg()
+    assert config_mod.review_lines(cfg) == [LINE_MODES] and LINE_MODES in config_mod.summary(cfg, "9.9.9")
+    assert main(["--config", str(modes.config_path), "check"]) == 0
+    assert LINE_MODES in capsys.readouterr().out
+    # each session's environment carries its own mode
+    envs = {t: runner.session_env({"HARNESS_READONLY_ALLOW": "stale"}, cfg, t, "HO-R", "s", "r", "verdict",
+                                  temp_dir=modes.root / "tmp" / t) for t in ("qa", "security", "app")}
+    assert envs["qa"]["HARNESS_READONLY_MODE"] == "checks"
+    assert json.loads(envs["qa"]["HARNESS_READONLY_ALLOW"]) == [LEDGER, "make drift-summary"]
+    assert envs["security"]["HARNESS_READONLY_MODE"] == "strict" and "HARNESS_READONLY_ALLOW" not in envs["security"]
+    assert not {"HARNESS_READONLY", "HARNESS_READONLY_MODE", "HARNESS_READONLY_ALLOW"} & set(envs["app"])
+    # the same command: allowed for qa, denied for security
+    data = {"cwd": str(cfg.team("app").repo), "tool_name": "Bash", "tool_input": {"command": LEDGER + " --verbose"}}
+    assert guard.decide(data, envs["qa"]) is None
+    assert guard.decide(data, envs["security"])[0] == "deny"
+    # dry-run shows both modes; the verdict sessions get their own read-only paragraph
+    setup(modes)
+    capsys.readouterr()
+    assert main(["--config", str(modes.config_path), "dry-run"]) == 0
+    assert LINE_MODES in capsys.readouterr().out
+    d, _ = setup(modes)
+    d.review_step()
+    reqs = by_reviewer(modes)
+    qa_prompt = d.work_prompt(verdict_cand("qa", reqs["qa"]["id"]), {}, None)
+    sec_prompt = d.work_prompt(verdict_cand("security", reqs["security"]["id"]), {}, None)
+    assert "Phase: verdict" in qa_prompt and "Phase: verdict" in sec_prompt
+    assert f"`{LEDGER}`, `make drift-summary`" in qa_prompt and "any change voids your verdict" in qa_prompt
+    assert prompts.readonly_rules() in sec_prompt and "Besides these" not in sec_prompt
+
+
+V0110_READONLY = (
+    "The reviewed repository is read-only for you: read it with read-only commands only (git log/show/diff/blame/"
+    "status, file reads). To run a check your instructions allow, `git clone` the repository into the session temp "
+    "directory or your own folder and run it there. Never commit, edit, reset, check out or delete anything in the "
+    "reviewed repository; write only in your own folder or the session temp directory. The dispatcher compares the "
+    "repository before and after your session: any change voids your verdict and is escalated to the owner."
+)
+
+
+def test_strict_paragraph_is_the_v0110_text_and_act_prompts_follow_the_mode(tmp_path):
+    cfg = config_mod.load(team_config(tmp_path, TEAMS2, {"qa": QA_CHECKS}))
+    assert prompts.readonly_rules() == V0110_READONLY == prompts.readonly_rules(cfg.team("security"))
+    assert V0110_READONLY in prompts.verdict_prompt(verdict_cand("security"), task=H, repo="/r",
+                                                    team=cfg.team("security"))
+    checks_text = prompts.readonly_rules(cfg.team("qa"))
+    assert checks_text.startswith(V0110_READONLY.split(" To run a check")[0])
+    assert ("Besides these, you may run the following commands in the reviewed repository itself (they must not "
+            f"change it): `{LEDGER}`, `make drift-summary`. Any other check runs in a `git clone`") in checks_text
+    assert checks_text.endswith("any change voids your verdict and is escalated to the owner.")
+    d = Dispatcher(cfg, out=[].append)
+    act = sel.Candidate(kind="work", team="qa", handover="HO-20261202-qq01", title="Question", phase="act",
+                        recency="", team_index=2)
+    assert d.work_prompt(act, {}, None).endswith(checks_text)
+    act.team = "security"
+    assert d.work_prompt(act, {}, None).endswith(V0110_READONLY)

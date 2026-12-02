@@ -229,13 +229,25 @@ def phase_prompt(c: Candidate, goal: str | None = None, denials: list[dict] | No
 
 # ---- the reviewer team (reviewer-team-kind R2, R8)
 
-READONLY_RULES = (
-    "The reviewed repository is read-only for you: read it with read-only commands only (git log/show/diff/blame/"
-    "status, file reads). To run a check your instructions allow, `git clone` the repository into the session temp "
-    "directory or your own folder and run it there. Never commit, edit, reset, check out or delete anything in the "
-    "reviewed repository; write only in your own folder or the session temp directory. The dispatcher compares the "
-    "repository before and after your session: any change voids your verdict and is escalated to the owner."
-)
+_RO_HEAD = ("The reviewed repository is read-only for you: read it with read-only commands only (git log/show/diff/"
+            "blame/status, file reads). ")
+_RO_CHECKS_STRICT = ("To run a check your instructions allow, `git clone` the repository into the session temp "
+                     "directory or your own folder and run it there. ")
+_RO_TAIL = ("Never commit, edit, reset, check out or delete anything in the reviewed repository; write only in your "
+            "own folder or the session temp directory. The dispatcher compares the repository before and after your "
+            "session: any change voids your verdict and is escalated to the owner.")
+
+
+def readonly_rules(team=None) -> str:
+    """The read-only paragraph of a reviewer's prompts, from its setting (reviewer-readonly-mode M5): strict (the
+    default, also without a team) is the v0.11.0 text; checks lists the commands it may run in place."""
+    allow = tuple(getattr(team, "readonly_allow", ()) or ()) if getattr(team, "readonly_mode", "") == "checks" else ()
+    if not allow:
+        return _RO_HEAD + _RO_CHECKS_STRICT + _RO_TAIL
+    listed = ", ".join(f"`{a}`" for a in allow)
+    return (_RO_HEAD + f"Besides these, you may run the following commands in the reviewed repository itself (they "
+            f"must not change it): {listed}. Any other check runs in a `git clone` in the session temp directory or "
+            "your own folder. " + _RO_TAIL)
 
 
 VERDICT_FORMAT_REMINDER = (
@@ -318,7 +330,7 @@ def focus_block(focus: tuple[str, str] | None) -> str:
 
 
 def verdict_prompt(c: Candidate, *, task: str | None, repo: str | None, goal: str | None = None,
-                   profile: Profile | None = None, focus: tuple[str, str] | None = None) -> str:
+                   profile: Profile | None = None, focus: tuple[str, str] | None = None, team=None) -> str:
     """The reviewer's session on a review request (R8); core-owned. The engine keeps the mechanics of review; what
     the reviewer checks is its configured `focus` (text, source), quoted when given (generic-reviewer-team G2)."""
     p = _profile(profile)
@@ -331,7 +343,7 @@ def verdict_prompt(c: Candidate, *, task: str | None, repo: str | None, goal: st
         "against the task and the rules it had to follow (the instructions named in the request).\n\n"
         + focus_block(focus)
         + "Your own instructions (`CLAUDE.md` in your folder) add detail.\n\n"
-        + READONLY_RULES + "\n\n"
+        + readonly_rules(team) + "\n\n"
         f"Do not act on the task's handover{f' {task}' if task else ''} (no ack, done, comment or return there): the "
         "dispatcher posts your verdict on it. Answer only the review request: write your answer to a file in the "
         f"session temp directory and run `ho respond {c.handover} --body-file <file>`. The first line of the answer "

@@ -32,6 +32,7 @@ given, whatever its name. Configuration keys are the same for both names.
 | `[[teams]]` `id`, `repo`, `kind`, `profile` | in priority order; `kind = "technical"` (the work phases of its profile: propose / apply / archive for `openspec`, apply only for `plain`) or `"product"` (act on handovers) or `"reviewer"` (an independent read-only review of every finished task of the technical teams it lists in `reviews`; see **Reviewer team**); `profile`: the team's workflow profile, default `[workflow] profile` (see **Workflow profiles**) |
 | `[[teams]]` `reviews`, `review_rounds` | a reviewer team only: `reviews = ["app"]`, the configured technical teams it reviews (a technical team may have several reviewers; empty or missing: it only handles handovers addressed to it, a note in `dry-run`); `review_rounds` 3 (integer ≥ 1: rejected verdicts of this reviewer per task before the owner is asked). Errors stop with exit 2: a reviewed team that is not configured or not `technical`, either key on another kind |
 | `[[teams]]` `review_focus`, `review_focus_file` | a reviewer team only, one of the two: what the reviewer checks, quoted in its verdict prompt. `review_focus`: inline text (non-empty); `review_focus_file`: a UTF-8 file relative to the configuration file, read again for each verdict prompt (a failed re-read uses the text read at start and prints a problem). Without either, the reviewer's workflow profile may supply a `review-focus` template; with no focus at all `check`, `dry-run` and the start summary warn. Errors stop with exit 2: either key on another kind, both set, `review_focus` not a non-empty string, the file missing, not UTF-8 or empty |
+| `[[teams]]` `readonly`, `readonly_allow` | a reviewer team only: how strict its read-only rule is. `readonly` `"strict"` (default: only read-only commands in a reviewed repository) or `"checks"`; with `"checks"`, `readonly_allow` is required: a non-empty list of command prefixes the reviewer may also run in a reviewed repository (`["python tools/ledger.py --check"]`, duplicates dropped). Errors stop with exit 2: either key on another kind, another mode, `readonly_allow` with `"strict"`, `"checks"` without a non-empty list, an entry that is empty or contains `;`, `&`, `|`, `<`, `>`, a backtick, `$(` or a newline. See **Reviewer team**, *Read-only mode per reviewer* |
 | `[workflow]` `profile`, `dir` | the pipeline-wide workflow profile, default `openspec` (built-in: `openspec`, `plain`); the profile directory for prompt overrides and user-defined profiles, default `workflows` next to the config file (may be absent; a `dir` given explicitly must exist). See **Workflow profiles** |
 | `[launch]` `permission_mode`, `extra_args` | default `auto`; `bypassPermissions` and `--bare` are refused |
 | `[answers]` `default`, `escalation_keywords` | the "choose the best variant" text; words that send a question to the owner (matched at a word start, case-insensitive, `ё` = `е`; the defaults include Russian stems such as `удал`, `пуш`, `депло`, `оплат`) |
@@ -765,6 +766,14 @@ kind = "reviewer"
 reviews = ["app"]        # a second reviewer of the same team
 review_rounds = 2
 review_focus = "Look for secrets in the diff, unsafe input handling and new dependencies."
+# no readonly key: security is strict
+```
+
+To let `qa` run its own read-only checks in place, add to its entry:
+
+```toml
+readonly = "checks"                                   # default "strict"
+readonly_allow = ["python tools/ledger.py --check", "make drift-summary"]
 ```
 
 **Review focus.** The verdict prompt always asks to review the work against the task and the rules it had to follow
@@ -777,8 +786,9 @@ with no focus is valid: it reviews only against the task and the rules, and `che
 print `Warning: reviewer team 'qa' has no review focus (...)`. The review request on the hub never carries the focus.
 
 The start summary, `check` and `dry-run` show one line per reviewed team with every reviewer, the source of its focus
-(the file as configured, `inline`, `profile <name>` or `no focus`) and its rounds limit:
-`Review: app -> qa (focus: reviewers/qa-focus.md, up to 3 rounds), security (focus: inline, up to 2 rounds)`. A
+(the file as configured, `inline`, `profile <name>` or `no focus`), its rounds limit and its read-only mode:
+`Review: app -> qa (focus: reviewers/qa-focus.md, up to 3 rounds, readonly: checks, 2 allowed), security (focus:
+inline, up to 2 rounds, readonly: strict)`. A
 pipeline without a reviewer works exactly as before. The cycle uses only existing `ho` commands:
 
 1. **Review request.** When `app` records `done` on a task, the dispatcher (no session) sends each of `app`'s reviewers
@@ -835,6 +845,26 @@ dispatcher compares the reviewed repositories' branch heads and `git status --po
 session: a difference is a `readonly_violation`; the verdict does not count (the request is returned to the reviewer)
 and the request is escalated to the owner. The dispatcher never repairs the repository. With parallel sessions, a
 reviewer session and a session in a repository it reviews never run at the same time.
+
+**Read-only mode per reviewer.** How strict the rule is, is set per reviewer team; nothing about it is fixed in the
+engine. A reviewer without `readonly` (or with `readonly = "strict"`) gets exactly the rule above. With
+`readonly = "checks"` the commands of its `readonly_allow` also count as read-only, so they may run in, `cd` into or
+name a reviewed repository and be part of a pipeline of read-only commands (`python tools/ledger.py --check | head
+-20`). Matching is word by word on a prefix: a command is allowed when its words start with all words of an entry
+(leading `X=1` assignments dropped, `\` read as `/`, a leading `./` dropped; the program is compared by its name
+without directory, case and `.exe` when the entry's program has no `/`, so `python.exe` and a full interpreter path
+match `python`; other words compare exactly). `python tools/ledger.py --check --verbose` matches the entry
+`python tools/ledger.py --check`; `python tools/ledger.py --checkall`, `python tools/ledger.py` and `python
+tools/other.py --check` do not. Trailing words are allowed, so write entries specific enough that no extra argument
+can make them write. In every mode output redirection, `tee`/`Out-File`/`Set-Content`, a command with an unresolved
+`$(...)`, backtick or variable, every command not on a list (`git commit`, an editor, an unlisted script) and file
+writes outside the reviewer's folder and the session temp directory stay denied; the deny reason of a reviewer in
+checks mode names its allowed commands. The verdict and act prompts follow the mode: a strict reviewer gets the
+paragraph above (the clone for every check), a checks reviewer additionally the list of commands it may run in
+place. The before/after comparison runs for every mode: an allowed command that changes the repository still voids
+the verdict. The dispatcher passes the mode to the hooks as `HARNESS_READONLY_MODE` and the list as
+`HARNESS_READONLY_ALLOW` (a JSON array); a missing or unreadable value means strict. Two reviewers of one repository
+may have different modes (`qa` checks, `security` strict): each session follows its own reviewer's setting.
 
 `plan` predicts the cycle: `app apply (finished; qa reviews (verdict))`, `qa verdict (accepted; product reviews)`,
 then `product review`; with two reviewers `app apply (finished; qa, security review (verdict))`, `qa verdict

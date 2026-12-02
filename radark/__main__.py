@@ -1829,9 +1829,11 @@ class Dispatcher:
         if cand.phase == "verdict":  # reviewer-team-kind R8
             task, repo = self.review_task(cand)
             focus = config_mod.review_focus(self.cfg, cand.team, prompts.template_values(cand, profile), self.problem)
-            return prompts.verdict_prompt(cand, task=task, repo=repo, goal=goal, profile=profile, focus=focus)
+            return prompts.verdict_prompt(cand, task=task, repo=repo, goal=goal, profile=profile, focus=focus,
+                                          team=self.cfg.team(cand.team))
         if cand.phase == "act" and self.cfg.readonly_repos(cand.team):  # a reviewer's other work stays read-only
-            return prompts.phase_prompt(cand, goal, no_goal=no_goal, profile=profile) + "\n\n" + prompts.READONLY_RULES
+            return prompts.phase_prompt(cand, goal, no_goal=no_goal, profile=profile) + "\n\n" + prompts.readonly_rules(
+                self.cfg.team(cand.team))
         if cand.phase == "review":
             denials = rec.pop("unescalated_denials", None) if consume else rec.get("unescalated_denials")
             return prompts.phase_prompt(cand, goal, denials=denials,

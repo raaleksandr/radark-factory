@@ -14,6 +14,10 @@ A reviewer session (reviewer-team-kind R9: `HARNESS_READONLY` names the reviewed
 `readonly` rule: a file write outside its own folder and the session temp directory is denied, and so is a shell
 command in or naming a reviewed repository unless every part of it is a read-only command; a leading `cd` sets the
 directory of the segments after it and a literal assignment names its value in later `$var`. This rule only denies.
+How strict it is comes from the reviewer's configuration (reviewer-readonly-mode M4): `HARNESS_READONLY_MODE` is
+`strict` (the default, also when missing or unknown) or `checks`; in checks mode `HARNESS_READONLY_ALLOW` (a JSON array
+of command prefixes) names commands that also count as read-only, matched word by word (M2). An unreadable setting
+means strict: it can only deny more. Output redirection and file writes stay denied in every mode.
 
 Anything else prints nothing, so the permission mode decides exactly as before. An allow is given only for a single
 simple command (no `;`, `&&`, `||`, `|`, `&`, newline, backtick, `$(`, redirection), so it covers exactly the
@@ -383,11 +387,62 @@ def session_tree(table: dict[int, dict], root: int | None = None) -> set[int]:
 
 # ---- read-only reviewed repositories (reviewer-team-kind R9)
 
-def readonly_reason(temp_dir: str | None) -> str:
+REASON_ALLOW_MAX = 300
+
+
+def readonly_reason(temp_dir: str | None, allow: list[str] | tuple[str, ...] = ()) -> str:
+    """The denial reason; in checks mode it also names the commands allowed for this reviewer (M5)."""
     where = temp_dir or "<session temp directory>"
-    return ("The reviewed repository is read-only: use git log/show/diff/blame/status and file reads; to run a check, "
-            f"`git clone <repository> {where}/<name>` (or run the clone and the check as separate commands), then "
-            f"`cd {where}/<name>` and run it there. A reviewer writes only in its own folder or `{where}`.")
+    extra = ""
+    if allow:
+        listed = ", ".join(f"`{a}`" for a in allow)
+        if len(listed) > REASON_ALLOW_MAX:
+            listed = listed[:REASON_ALLOW_MAX].rstrip() + "…"
+        extra = f" or one of the commands allowed for this reviewer: {listed}"
+    return ("The reviewed repository is read-only: use git log/show/diff/blame/status and file reads" + extra
+            + f"; to run a check, `git clone <repository> {where}/<name>` (or run the clone and the check as separate "
+            f"commands), then `cd {where}/<name>` and run it there. A reviewer writes only in its own folder or "
+            f"`{where}`.")
+
+
+def readonly_setting(env: dict) -> list[str]:
+    """The allow entries of a reviewer in checks mode; empty (strict) when the mode is missing, unknown or the list
+    is not a JSON array of non-empty strings (fail closed, reviewer-readonly-mode M4)."""
+    if (env.get("HARNESS_READONLY_MODE") or "").strip() != "checks":
+        return []
+    try:
+        allow = json.loads(env.get("HARNESS_READONLY_ALLOW") or "")
+    except ValueError:
+        return []
+    if not isinstance(allow, list) or not allow or not all(isinstance(a, str) and a.strip() for a in allow):
+        return []
+    return [a.strip() for a in allow]
+
+
+def _word(w: str) -> str:
+    w = w.replace("\\", "/")
+    return w[2:] if w.startswith("./") else w
+
+
+def _program(w: str) -> str:
+    name = w.rsplit("/", 1)[-1].lower()
+    return name.removesuffix(".exe")
+
+
+def allowed_by(argv: list[str], allow: list[list[str]]) -> bool:
+    """The segment's words start with all words of an entry (M2): words normalised (backslash -> `/`, no leading `./`);
+    the program compared by base name, case-folded and without `.exe`, when the entry's program has no `/`."""
+    if any(UNRESOLVED.search(a) for a in argv):  # `$(...)`, a backtick or a variable left: not a known command
+        return False
+    words = [_word(a) for a in argv]
+    for entry in allow:
+        want = [_word(e) for e in entry]
+        if not want or len(words) < len(want):
+            continue
+        first_ok = _program(words[0]) == _program(want[0]) if "/" not in want[0] else words[0] == want[0]
+        if first_ok and words[1:len(want)] == want[1:]:
+            return True
+    return False
 
 
 EDIT_TOOLS = ("Write", "Edit", "NotebookEdit")
@@ -462,11 +517,14 @@ def _branch_readonly(rest: list[str]) -> bool:
     return not names  # `git branch <name>` creates a branch
 
 
-def _segment_readonly(argv: list[str], cwds: list[str], roots: list[str]) -> bool:
-    """One command of a shell line only reads (the read-only allowlist of design R9)."""
+def _segment_readonly(argv: list[str], cwds: list[str], roots: list[str], allow: list[list[str]] | None = None) -> bool:
+    """One command of a shell line only reads (the read-only allowlist of design R9), or, in checks mode, starts with
+    an allow entry of the reviewer (reviewer-readonly-mode M3)."""
     while argv and ASSIGN_SH.match(argv[0]):  # `X=1 cmd ...`: the assignment itself writes nothing
         argv = argv[1:]
     if not argv:
+        return True
+    if allow and allowed_by(argv, allow):
         return True
     name = os.path.basename(argv[0]).lower()
     args = argv[1:]
@@ -495,7 +553,7 @@ def _segment_readonly(argv: list[str], cwds: list[str], roots: list[str]) -> boo
     if name == "sed":
         return not any(a.startswith("-i") or a.startswith("--in-place") for a in args)
     if name == "xargs":
-        return len(args) > 0 and _segment_readonly(args, cwds, roots)
+        return len(args) > 0 and _segment_readonly(args, cwds, roots, allow)
     return name in RO_READERS or name.removesuffix(".exe") in RO_READERS
 
 
@@ -528,7 +586,9 @@ def readonly_rule(tool: str, tool_input: dict, cwd: str, env: dict) -> tuple[str
     roots = readonly_roots(env)
     if not roots:
         return None
-    reason = readonly_reason(env.get("HARNESS_TEMP"))
+    entries = readonly_setting(env)
+    allow = [w for w in (tokens(e) for e in entries) if w]
+    reason = readonly_reason(env.get("HARNESS_TEMP"), entries)
     if tool in EDIT_TOOLS:
         path = tool_input.get("file_path") or tool_input.get("notebook_path")
         if not isinstance(path, str) or not path.strip():
@@ -599,7 +659,7 @@ def readonly_rule(tool: str, tool_input: dict, cwd: str, env: dict) -> tuple[str
         if any(WRITES_OUTPUT.search(raw) for raw, _, _, _ in pipeline):
             return "deny", reason
         for _, argv, _, where in pipeline:
-            if argv is None or (argv and not _segment_readonly(argv, where, roots)):
+            if argv is None or (argv and not _segment_readonly(argv, where, roots, allow)):
                 return "deny", reason
     return None
 

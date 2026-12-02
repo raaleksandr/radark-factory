@@ -59,7 +59,8 @@ with open(base + ".calls", "a", encoding="utf-8") as fh:
                          "env": {k: os.environ.get(k) for k in ("ANTHROPIC_API_KEY", "HARNESS_TEAM", "HARNESS_HANDOVER",
                                                                 "HARNESS_SESSION", "HARNESS_RUN_ID", "HO_TEAM", "TEMP", "TMP",
                                                                 "TMPDIR", "HARNESS_TEMP", "HARNESS_SYSTEM_TEMP",
-                                                                "HARNESS_REPO", "HARNESS_PARALLEL_SESSIONS")}}) + "\n")
+                                                                "HARNESS_REPO", "HARNESS_PARALLEL_SESSIONS", "HARNESS_READONLY",
+                                                                "HARNESS_READONLY_MODE", "HARNESS_READONLY_ALLOW")}}) + "\n")
 scenarios = json.load(open(base, encoding="utf-8"))
 counter = base + ".n"
 if isinstance(scenarios, dict):  # {team: [scenarios]}: each team plays its own list (parallel sessions)

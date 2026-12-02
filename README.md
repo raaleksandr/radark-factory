@@ -71,7 +71,8 @@ technical teams it lists, read-only, before the sender's review: the dispatcher 
 `done`, the reviewer answers `Verdict: accepted` or `Verdict: rejected` with reasons, the verdict is commented on the
 task, and a rejection goes back to the technical team like a return. The reviewer kind is generic: the engine keeps
 only the mechanics of review, and *what* a reviewer checks (tests, UI/UX, security, ...) is its configured focus
-(`review_focus` or `review_focus_file`). A technical team may have several reviewers (for example `qa` and
+(`review_focus` or `review_focus_file`), and how strict its read-only rule is (`readonly = "strict"`, or `"checks"`
+with a `readonly_allow` list of commands it may run in place) is set per reviewer team too. A technical team may have several reviewers (for example `qa` and
 `security`); the sender (for example `product`) reviews only after every reviewer accepted and sees every verdict in
 its prompt. See "Reviewer team" in [radark/README.md](radark/README.md).
 

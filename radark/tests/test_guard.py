@@ -450,3 +450,105 @@ def test_readonly_reason_names_the_temp_path_once(review):
     assert "``" not in reason and reason.count("`") % 2 == 0
     assert "separate commands" in reason
     assert "<session temp directory>" in guard.readonly_reason(None)
+
+
+# ---- read-only mode per reviewer (reviewer-readonly-mode M2-M5, tasks 5.2, 5.3)
+
+LEDGER = "python tools/ledger.py --check"
+
+
+def checks(review, allow=(LEDGER,)):
+    return {**review["env"], "HARNESS_READONLY_MODE": "checks", "HARNESS_READONLY_ALLOW": json.dumps(list(allow))}
+
+
+def ro_env(review, env, command, tool="Bash", cwd=None):
+    return guard.decide({"cwd": str(cwd or review["app"]), **shell(command, tool=tool)}, env)
+
+
+@pytest.mark.parametrize("mode", [None, "strict"])
+def test_strict_reviewer_cannot_run_a_check_in_place(review, mode):
+    env = dict(review["env"], **({"HARNESS_READONLY_MODE": mode} if mode else {}))
+    decision, reason, rule = ro_env(review, env, LEDGER)
+    assert (decision, rule) == ("deny", "readonly")
+    assert reason == guard.readonly_reason(str(review["temp"]))  # the v0.11.0 reason
+    assert "allowed for this reviewer" not in reason
+
+
+@pytest.mark.parametrize("command, tool", [
+    ("git status --porcelain | wc -l", "Bash"),
+    ("git diff --name-only HEAD~1 | grep spec; git status --porcelain | wc -l", "Bash"),
+    ("git status --porcelain | Measure-Object -Line", "PowerShell"),
+    ("git status --porcelain 2>/dev/null || true", "Bash"),
+])
+def test_strict_reviewer_read_only_pipelines_pass(review, command, tool):  # design M7: per-segment judgement
+    assert ro_env(review, review["env"], command, tool=tool) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    LEDGER,
+    LEDGER + " --verbose",
+    "python.exe tools/ledger.py --check",
+    "C:/Python312/python.exe tools/ledger.py --check",
+    r"/usr/bin/python tools\ledger.py --check",
+    "python ./tools/ledger.py --check",
+    LEDGER + " | head -20",
+    LEDGER + " 2>&1 | head -20",
+    "X=1 " + LEDGER,
+])
+def test_checks_reviewer_runs_an_allowed_command_in_place(review, command):
+    assert ro_env(review, checks(review), command) is None, command
+    assert ro_env(review, checks(review), f'cd "{review["app"]}" && {command}', cwd=review["qa"]) is None, command
+    assert ro_env(review, checks(review), f"git -C {review['app']} log -1; {command}", cwd=review["app"]) is None
+
+
+@pytest.mark.parametrize("command", [
+    "python tools/ledger.py --checkall",
+    "python tools/ledger.py",
+    "python tools/other.py --check",
+    "python3x tools/ledger.py --check",
+    "Python tools/Ledger.py --check",
+])
+def test_checks_reviewer_near_misses_are_denied(review, command):
+    decision, reason, rule = ro_env(review, checks(review), command)
+    assert (decision, rule) == ("deny", "readonly"), command
+    assert "one of the commands allowed for this reviewer: `python tools/ledger.py --check`" in reason
+
+
+@pytest.mark.parametrize("command", [
+    "git commit -am x",
+    LEDGER + " > out.txt",
+    LEDGER + " | tee x",
+    LEDGER + " | Out-File x",
+    LEDGER + "; rm -rf src",
+    "git ls-files | xargs rm",
+    "make drift-summary",
+    LEDGER + " $(cat flags)",
+])
+def test_checks_reviewer_writes_stay_denied(review, command):
+    assert ro_env(review, checks(review), command)[0] == "deny", command
+
+
+def test_checks_reviewer_xargs_and_edits(review):
+    assert ro_env(review, checks(review), "git ls-files | xargs " + LEDGER) is None
+    decision, _, rule = guard.decide({"cwd": str(review["qa"]), **edit("Write", review["app"] / "src" / "cache.py")}, checks(review))
+    assert (decision, rule) == ("deny", "readonly")
+
+
+@pytest.mark.parametrize("mode, allow", [
+    ("checks", "not json"), ("checks", '{"a": 1}'), ("checks", "[]"), ("checks", '[3]'), ("checks", '[""]'),
+    ("checks", None), ("lenient", json.dumps([LEDGER])), ("", json.dumps([LEDGER])),
+])
+def test_unreadable_mode_or_allow_list_is_strict(review, mode, allow):
+    env = {**review["env"], "HARNESS_READONLY_MODE": mode}
+    if allow is not None:
+        env["HARNESS_READONLY_ALLOW"] = allow
+    decision, reason, _ = ro_env(review, env, LEDGER)
+    assert decision == "deny" and reason == guard.readonly_reason(str(review["temp"]))
+
+
+def test_reason_lists_long_allow_lists_cut(review):
+    many = [f"make target-{i:03d}" for i in range(40)]
+    _, reason, _ = ro_env(review, checks(review, many), "make other")
+    listed = reason.split("allowed for this reviewer: ", 1)[1].split("; to run a check", 1)[0]
+    assert len(listed) <= guard.REASON_ALLOW_MAX + 1 and listed.endswith("…")
+    assert ro_env(review, checks(review, many), "make target-039 -n") is None
