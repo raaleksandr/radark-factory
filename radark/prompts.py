@@ -245,11 +245,24 @@ VERDICT_FORMAT_REMINDER = (
 )
 
 
-def review_return_body(reviewer: str, rnd: int, reasons: str) -> str:
-    """The return of a task for a rejected verdict, made by the dispatcher in the sender's name (R5)."""
-    return (f"Returned for reviewer {reviewer}'s rejected verdict (round {rnd}); this return was made by the dispatcher "
-            "for the reviewer. Fix what the reviewer names, then report the task done again: the reviewer reviews it "
-            "again." + (f"\n\n{reasons}" if reasons else ""))
+def review_return_body(rejections: list[dict]) -> str:
+    """The one return of a task for the rejected verdicts of its latest `done`, made by the dispatcher in the sender's
+    name (generic-reviewer-team G3). `rejections`: [{reviewer, round, reasons}] in configuration order."""
+    if len(rejections) == 1:
+        r = rejections[0]
+        head = (f"Returned for reviewer {r['reviewer']}'s rejected verdict (round {r['round']}); this return was made "
+                "by the dispatcher for the reviewer. Fix what the reviewer names, then report the task done again: "
+                "every reviewer reviews it again.")
+        return head + (f"\n\n{r['reasons']}" if r.get("reasons") else "")
+    names = ", ".join(r["reviewer"] for r in rejections)
+    lines = [f"Returned for the rejected verdicts of reviewers {names}; this return was made by the dispatcher for the "
+             "reviewers. Fix what each reviewer names, then report the task done again: every reviewer reviews it "
+             "again."]
+    for r in rejections:
+        lines += ["", f"Reviewer {r['reviewer']} (round {r['round']}):"]
+        if r.get("reasons"):
+            lines.append(_quote(r["reasons"]))
+    return "\n".join(lines)
 
 
 def independent_review_block(verdicts: str) -> str:
@@ -296,18 +309,28 @@ def review_request_body(*, task: str, title: str, team: str, repo: str, rnd: int
     return "\n".join(lines)
 
 
+def focus_block(focus: tuple[str, str] | None) -> str:
+    """The reviewer's configured focus, quoted with its source (generic-reviewer-team G2); empty without one."""
+    if not focus:
+        return ""
+    text, source = focus
+    return f"What this review checks (your review focus, from {source}):\n\n{_quote(text)}\n\n"
+
+
 def verdict_prompt(c: Candidate, *, task: str | None, repo: str | None, goal: str | None = None,
-                   profile: Profile | None = None) -> str:
-    """The reviewer's session on a review request (R8); core-owned, no profile template."""
+                   profile: Profile | None = None, focus: tuple[str, str] | None = None) -> str:
+    """The reviewer's session on a review request (R8); core-owned. The engine keeps the mechanics of review; what
+    the reviewer checks is its configured `focus` (text, source), quoted when given (generic-reviewer-team G2)."""
     p = _profile(profile)
     task_text = f"task {task}" if task else "the task the request references"
     body = (
         f"Handover {c.handover} (\"{c.title}\"). Phase: verdict (independent review).\n\n"
         + _HUB + f"Before the first handover in this session, read `$HO_HUB/AGENTS.md`. Read the review request with "
         f"`ho show {c.handover} --json`: it names {task_text}, the repository"
-        + (f" ({repo})" if repo else "") + ", the commit range and the rules the work had to follow. Check the work "
-        "against the task and those rules: does it do what the task asks, do the tests really test it (not weakened "
-        "or rewritten to pass), is anything skipped or left out?\n\n"
+        + (f" ({repo})" if repo else "") + ", the commit range and the rules the work had to follow. Review the work "
+        "against the task and the rules it had to follow (the instructions named in the request).\n\n"
+        + focus_block(focus)
+        + "Your own instructions (`CLAUDE.md` in your folder) add detail.\n\n"
         + READONLY_RULES + "\n\n"
         f"Do not act on the task's handover{f' {task}' if task else ''} (no ack, done, comment or return there): the "
         "dispatcher posts your verdict on it. Answer only the review request: write your answer to a file in the "

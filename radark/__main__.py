@@ -397,6 +397,7 @@ class Dispatcher:
             return
         sent = self.sent_now()
         wrote = self.process_verdicts(sent, reviews)
+        wrote = self.settle_reviews(reviews, fresh=wrote) or wrote
         wrote = self.request_reviews(sent, reviews) or wrote
         if wrote:
             self.sync_hub()
@@ -431,15 +432,16 @@ class Dispatcher:
             frm = f"{first[0]}^" if first else None
         return {"from": frm, "to": to}
 
-    def request_reviews(self, sent: dict[str, list[dict]], reviews: dict[str, str]) -> bool:
-        """One review request per `done` of a reviewed team (R2): the hub is the source of truth, so a restart never
-        loses or duplicates a round. Returns whether a request was sent."""
+    def request_reviews(self, sent: dict[str, list[dict]], reviews: dict[str, list[str]]) -> bool:
+        """One review request per reviewer per `done` of a reviewed team (R2, generic-reviewer-team G3): the hub is the
+        source of truth, checked per reviewer, so a restart never loses or duplicates a request of any reviewer.
+        Returns whether a request was sent."""
         wrote = False
         shows = (self._fetched or ({}, {}))[1]  # this iteration's fetch; after a session: read now
         for hid, rec in list(self.state.records.items()):
             worker = rec.get("team")
-            reviewer = reviews.get(worker)
-            if not reviewer or rec.get("phase") != "done" or self.state.blocked(hid):
+            reviewers = reviews.get(worker) or []
+            if not reviewers or rec.get("phase") != "done" or self.state.blocked(hid):
                 continue
             show = shows.get(hid)
             if show is None:
@@ -451,42 +453,49 @@ class Dispatcher:
             done_at = sel.latest_done(show, worker)
             if not done_at:
                 continue
-            earlier = sel.review_requests(sent.get(worker) or [], hid, reviewer)
-            if any(h.get("created", "") > done_at for h in earlier):
-                continue
-            if sel.is_closed(show) and (not show.get("auto_close") or rec.get("review")):
+            entries = review_entries(rec)
+            if sel.is_closed(show) and (not show.get("auto_close") or entries):
                 continue  # closed by its author: reviewed only when auto-closed at the done (R2)
-            rnd = len(earlier) + 1
-            title = show.get("title") or rec.get("title") or ""
-            rng = self.review_range(worker, rec)
-            previous = dict(rec.get("review") or {})
-            last = [v for v in sel.verdicts(show, worker) if v["reviewer"] == reviewer]
-            if last:
-                previous["reasons"] = last[-1]["reasons"]
-            repo = self.cfg.team(worker).repo
-            rules = [str(repo / n) for n in ("CLAUDE.md", "AGENTS.md") if (repo / n).is_file()]
-            body = prompts.review_request_body(task=hid, title=title, team=worker, repo=str(repo), rnd=rnd, rng=rng,
-                                               previous=previous if rnd > 1 else None, instructions=rules)
-            try:
-                rid = self.hub.new(worker, reviewer, prompts.review_request_title(title), body,
-                                   tags=[sel.REVIEW_TAG], refs=[hid], auto_close=False)["id"]
-            except (HoError, KeyError) as exc:
-                self.log.write("review_request_failed", handover=hid, team=worker, reviewer=reviewer, error=str(exc))
-                self.problem(f"could not send the review request for {hid} to {reviewer}: {exc}")
-                continue
-            wrote = True
-            rec["review"] = {"request": rid, "reviewer": reviewer, "round": rnd, "range": rng, "sent": now_ts()}
-            self.log.write("review_requested", handover=hid, team=worker, request=rid, reviewer=reviewer, round=rnd,
-                           range=rng)
-            self.out(f"{stamp()}  {worker} {hid}: done; review request {rid} sent to {reviewer} (round {rnd})")
-            self.state.save()
+            rng = None
+            for reviewer in reviewers:
+                earlier = sel.review_requests(sent.get(worker) or [], hid, reviewer)
+                if any(h.get("created", "") > done_at for h in earlier):
+                    continue
+                rnd = len(earlier) + 1
+                title = show.get("title") or rec.get("title") or ""
+                rng = rng or self.review_range(worker, rec)
+                previous = dict(entries.get(reviewer) or {})
+                last = [v for v in sel.verdicts(show, worker) if v["reviewer"] == reviewer]
+                if last:
+                    previous["reasons"] = last[-1]["reasons"]
+                repo = self.cfg.team(worker).repo
+                rules = [str(repo / n) for n in ("CLAUDE.md", "AGENTS.md") if (repo / n).is_file()]
+                body = prompts.review_request_body(task=hid, title=title, team=worker, repo=str(repo), rnd=rnd,
+                                                   rng=rng, previous=previous if rnd > 1 else None, instructions=rules)
+                try:
+                    rid = self.hub.new(worker, reviewer, prompts.review_request_title(title), body,
+                                       tags=[sel.REVIEW_TAG], refs=[hid], auto_close=False)["id"]
+                except (HoError, KeyError) as exc:
+                    self.log.write("review_request_failed", handover=hid, team=worker, reviewer=reviewer,
+                                   error=str(exc))
+                    self.problem(f"could not send the review request for {hid} to {reviewer}: {exc}")
+                    continue
+                wrote = True
+                entries[reviewer] = {"request": rid, "round": rnd, "range": rng, "sent": now_ts()}
+                rec["reviews"] = entries
+                rec.pop("review", None)  # the RB-044 single-reviewer key, read by `review_entries`
+                self.log.write("review_requested", handover=hid, team=worker, request=rid, reviewer=reviewer,
+                               round=rnd, range=rng)
+                self.out(f"{stamp()}  {worker} {hid}: done; review request {rid} sent to {reviewer} (round {rnd})")
+                self.state.save()
         return wrote
 
-    def process_verdicts(self, sent: dict[str, list[dict]], reviews: dict[str, str]) -> bool:
-        """Handle every open review request its reviewer answered or declined (R3): the verdict is commented on the
-        task as the worker, the request closed; a rejection returns the task (R5). Returns whether the hub changed."""
+    def process_verdicts(self, sent: dict[str, list[dict]], reviews: dict[str, list[str]]) -> bool:
+        """Handle every open review request its reviewer answered or declined (R3), for every (worker, reviewer)
+        pair: the verdict is commented on the task as the worker, the request closed; `settle_reviews` returns the
+        task (generic-reviewer-team G3). Returns whether the hub changed."""
         wrote = False
-        for worker, reviewer in reviews.items():
+        for worker, reviewer in ((w, r) for w, rs in reviews.items() for r in rs):
             for h in sent.get(worker) or []:
                 if h.get("status") == "closed" or not sel.is_review_request(h, self.state.records):
                     continue
@@ -534,8 +543,8 @@ class Dispatcher:
 
     def record_verdict(self, rid: str, worker: str, reviewer: str, task: str, verdict: str, body: str,
                        requests: list[dict]) -> bool:
-        """Comment the verdict on the task (once per request), close the request, log it; a rejection returns the
-        task (R3, R5)."""
+        """Comment the verdict on the task (once per request), close the request, log it (R3); a rejection is settled
+        by `settle_reviews` once every reviewer has answered (generic-reviewer-team G3)."""
         rnd = next((i for i, h in enumerate(requests, 1) if h["id"] == rid), len(requests) or 1)
         reasons = sel.verdict_reasons(body)
         try:
@@ -554,42 +563,99 @@ class Dispatcher:
                        verdict=verdict)
         self.out(f"{stamp()}  {reviewer} {rid}: verdict {verdict} for {task} (round {rnd})")
         rec = self.state.get(task)
-        if rec is not None and rec.get("review"):
-            rec["review"]["verdict"] = verdict
-        if verdict == "rejected":
-            self.reject(task, worker, reviewer, rnd, reasons, task_show)
+        if rec is not None:
+            entries = review_entries(rec)
+            entries.setdefault(reviewer, {"request": rid, "round": rnd})["verdict"] = verdict
+            rec["reviews"] = entries
+            rec.pop("review", None)
         self.state.save()
         return True
 
-    def reject(self, task: str, worker: str, reviewer: str, rnd: int, reasons: str, task_show: dict) -> None:
-        """A rejected verdict (R5): the task goes back to the worker in its configured sender's name; at the round
-        limit it is escalated to the owner instead; an unconfigured sender or a closed task: the comment only."""
+    def settle_reviews(self, reviews: dict[str, list[str]], fresh: bool = False) -> bool:
+        """Settle a round (generic-reviewer-team G3): when every reviewer of a task's worker has a verdict newer than
+        the worker's latest `done` and at least one rejected, return the task once (or escalate it, or only note the
+        wait for a closed task or an unconfigured sender). One return per `done`, also across a restart: a return to
+        the worker newer than the `done` already settles it. `fresh`: the hub changed in this step, read it again.
+        Returns whether the hub changed."""
+        wrote = False
+        shows = {} if fresh else (self._fetched or ({}, {}))[1]
+        for hid, rec in list(self.state.records.items()):
+            worker = rec.get("team")
+            reviewers = reviews.get(worker) or []
+            if not reviewers or rec.get("phase") != "done" or self.state.blocked(hid):
+                continue
+            show = shows.get(hid)
+            if show is None:
+                try:
+                    show = self.hub.show(hid)
+                except HoError as exc:
+                    self.problem(f"ho show {hid} failed: {exc}")
+                    continue
+            done_at = sel.latest_done(show, worker)
+            if not done_at or rec.get("review_settled") == done_at:
+                continue
+            latest = {v["reviewer"]: v for v in sel.verdicts(show, worker) if v["at"] > done_at}
+            if any(r not in latest for r in reviewers):
+                continue  # waits for every reviewer before a return (G3)
+            rejecting = [latest[r] for r in reviewers if latest[r]["verdict"] == "rejected"]
+            if not rejecting:
+                continue
+            if any(e.get("action") == "return" and e.get("target") == worker and e.get("at", "") > done_at
+                   for e in show.get("events", [])):
+                rec["review_settled"] = done_at  # returned before a restart
+                self.state.save()
+                continue
+            wrote = self.reject(hid, worker, rejecting, show) or wrote
+            if not self.state.blocked(hid):
+                rec["review_settled"] = done_at
+            self.state.save()
+        return wrote
+
+    def reject(self, task: str, worker: str, rejecting: list[dict], task_show: dict) -> bool:
+        """The rejected verdicts of one `done` (R5, generic-reviewer-team G3): the task goes back to the worker once in
+        its configured sender's name with every rejection; when a rejecting reviewer has rejected the task as often as
+        its `review_rounds`, it is escalated to the owner instead; an unconfigured sender or a closed task: the
+        comments only. Returns whether the hub changed."""
         sender = task_show.get("from")
-        limit = self.cfg.team(reviewer).review_rounds
-        if sel.is_closed(task_show) or sender not in self.cfg.team_ids():
-            self.log.write("review_rejected_waits", handover=task, team=worker, reviewer=reviewer, sender=sender)
-            rec = self.state.get(task)
-            if rec is not None and rec.get("review") and not sel.is_closed(task_show):
-                rec["review"]["waits"] = sender or "its author"
-            self.out(f"    {task}: rejected by {reviewer}; waits for {sender or 'its author'} (not run by this "
-                     "dispatcher)" if not sel.is_closed(task_show) else f"    {task}: rejected by {reviewer}; the "
-                     "task is already closed (verdict commented only)")
-            return
-        if rnd >= limit:
-            self.escalate(task, worker, f"reviewer {reviewer} rejected {rnd} times",
-                          question=f"Reviewer {reviewer} rejected the work {rnd} times; last reasons:\n{reasons}")
-            return
-        try:
-            self.hub.return_part(task, worker, sender, prompts.review_return_body(reviewer, rnd, reasons))
-        except HoError as exc:
-            self.problem(f"could not return {task} to {worker} for {reviewer}'s rejected verdict: {exc}")
-            self.escalate(task, worker, f"reviewer {reviewer} rejected the work; the return failed: {exc}")
-            return
+        names = ", ".join(v["reviewer"] for v in rejecting)
         rec = self.state.get(task)
+        if sel.is_closed(task_show) or sender not in self.cfg.team_ids():
+            self.log.write("review_rejected_waits", handover=task, team=worker, reviewers=[v["reviewer"] for v in
+                                                                                        rejecting], sender=sender)
+            if rec is not None and not sel.is_closed(task_show):
+                entries = review_entries(rec)
+                for v in rejecting:
+                    entries.setdefault(v["reviewer"], {"request": v["request"], "round": v["round"]}).update(
+                        verdict="rejected", waits=sender or "its author")
+                rec["reviews"] = entries
+            self.out(f"    {task}: rejected by {names}; waits for {sender or 'its author'} (not run by this "
+                     "dispatcher)" if not sel.is_closed(task_show) else f"    {task}: rejected by {names}; the "
+                     "task is already closed (verdict commented only)")
+            return False
+        every = sel.verdicts(task_show, worker)
+        over = [(v["reviewer"], n) for v in rejecting
+                if (n := sum(1 for x in every if x["reviewer"] == v["reviewer"] and x["verdict"] == "rejected"))
+                >= self.cfg.team(v["reviewer"]).review_rounds]
+        if over:
+            reviewer, n = over[0]
+            reasons = "\n\n".join(f"Reviewer {v['reviewer']} (round {v['round']}):\n{v['reasons'] or '(no reasons)'}"
+                                   for v in rejecting)
+            self.escalate(task, worker, f"reviewer {reviewer} rejected {n} times",
+                          question=f"Reviewer {reviewer} rejected the work {n} times; last reasons:\n{reasons}")
+            return True
+        try:
+            self.hub.return_part(task, worker, sender, prompts.review_return_body(
+                [{"reviewer": v["reviewer"], "round": v["round"], "reasons": v["reasons"]} for v in rejecting]))
+        except HoError as exc:
+            self.problem(f"could not return {task} to {worker} for {names}'s rejected verdicts: {exc}")
+            self.escalate(task, worker, f"reviewer {names} rejected the work; the return failed: {exc}")
+            return False
         if rec is not None:
             rec["phase"] = "apply"
-        self.log.write("review_return", handover=task, team=worker, reviewer=reviewer, sender=sender, round=rnd)
-        self.out(f"    {task} returned to {worker} in {sender}'s name for {reviewer}'s rejected verdict")
+        self.log.write("review_return", handover=task, team=worker, reviewers=[v["reviewer"] for v in rejecting],
+                       rounds={v["reviewer"]: v["round"] for v in rejecting}, sender=sender)
+        self.out(f"    {task} returned to {worker} in {sender}'s name for the rejected verdicts of {names}")
+        return True
 
     def readonly_snapshot(self, team: str) -> dict[str, list]:
         """Branch heads and `git status --porcelain` of each repository a reviewer reads (R9)."""
@@ -792,7 +858,7 @@ class Dispatcher:
         self.after_session(cand, rec, result, since)
         self.drop_running()  # its end is processed (design D6)
         self.state.save()
-        if rec.get("phase") == "done" and self.cfg.reviewer_of(rec.get("team") or "") is not None:
+        if rec.get("phase") == "done" and self.cfg.reviewers_of(rec.get("team") or ""):
             self._sent_scan = None  # reviewer-team-kind R2: the request right after the worker's `done`
             self.review_step()
         if self.is_goal_work(cand):  # the next step after the goal work is done is a goal check (paused-work D5)
@@ -1762,7 +1828,8 @@ class Dispatcher:
             return prompts.decision_prompt(cand, goal, no_goal=no_goal, profile=profile)
         if cand.phase == "verdict":  # reviewer-team-kind R8
             task, repo = self.review_task(cand)
-            return prompts.verdict_prompt(cand, task=task, repo=repo, goal=goal, profile=profile)
+            focus = config_mod.review_focus(self.cfg, cand.team, prompts.template_values(cand, profile), self.problem)
+            return prompts.verdict_prompt(cand, task=task, repo=repo, goal=goal, profile=profile, focus=focus)
         if cand.phase == "act" and self.cfg.readonly_repos(cand.team):  # a reviewer's other work stays read-only
             return prompts.phase_prompt(cand, goal, no_goal=no_goal, profile=profile) + "\n\n" + prompts.READONLY_RULES
         if cand.phase == "review":
@@ -3483,13 +3550,26 @@ def sender_hold_lines(d: "Dispatcher") -> list[str]:
 
 def review_lines(d: "Dispatcher") -> list[str]:
     """dry-run: the review cycle (reviewer-team-kind R10): the reviewed teams and the tasks waiting for a verdict."""
-    lines = config_mod.review_notes(d.cfg)  # the `Review:` lines are in the start summary above
+    # the `Review:` lines and the no-focus warnings are in the start summary above
+    lines = [n for n in config_mod.review_notes(d.cfg) if not n.startswith("Warning:")]
     if d.cfg.review_map():
-        lines.append("A reviewed team's `done` would send a review request to its reviewer (ho new --expects response "
-                     "--tag review --ref <task>); the sender reviews after an accepted verdict.")
+        lines.append("A reviewed team's `done` would send a review request to each of its reviewers (ho new --expects "
+                     "response --tag review --ref <task>); the sender reviews after every reviewer accepted.")
     lines += [f"Held ({sel.GATE_REASON}): {hid} ({d.item_team(hid) or '?'}) {sel.gate_text(entries)}"
               for hid, entries in d._review_gates.items()]
     return lines
+
+
+def review_entries(rec: dict) -> dict[str, dict]:
+    """The per-reviewer review state of a record, {reviewer: {request, round, range, sent, verdict, waits}}
+    (generic-reviewer-team G3); an RB-044 `review` entry is read as one reviewer's."""
+    found = rec.get("reviews")
+    if isinstance(found, dict):
+        return {k: dict(v) for k, v in found.items() if isinstance(v, dict)}
+    old = rec.get("review")
+    if isinstance(old, dict) and old.get("reviewer"):
+        return {old["reviewer"]: {k: v for k, v in old.items() if k != "reviewer"}}
+    return {}
 
 
 def check_command(cfg: config_mod.Config) -> int:
@@ -3511,9 +3591,11 @@ def review_gate_status(cfg: config_mod.Config) -> list[str]:
         return [f"Held ({sel.GATE_REASON}): {hid} ({rec.get('team')}) {sel.gate_text(g)}"
                 for hid, rec in (data.get("handovers") or {}).items()
                 if isinstance(g := rec.get("review_gate"), list) and g] + [
-            f"Rejected by {r.get('reviewer')}: {hid} ({rec.get('team')}) waits for {r['waits']} (not run by this "
+            f"Rejected by {', '.join(names)}: {hid} ({rec.get('team')}) waits for {waits[0]} (not run by this "
             "dispatcher)" for hid, rec in (data.get("handovers") or {}).items()
-            if isinstance(r := rec.get("review"), dict) and r.get("verdict") == "rejected" and r.get("waits")]
+            if (names := [v for v, r in review_entries(rec).items() if r.get("verdict") == "rejected"
+                          and r.get("waits")])
+            and (waits := [review_entries(rec)[v]["waits"] for v in names])]
     except (OSError, ValueError, TypeError, AttributeError, KeyError):
         return []
 

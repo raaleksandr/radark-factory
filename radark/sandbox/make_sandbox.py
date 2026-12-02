@@ -8,7 +8,7 @@ no OpenSpec) and <dir>/repos/product (product, with a tiny backlog), each with a
 .claude/settings.json pointing at the sandbox hub (OpenSpec, `openspec init --tools claude`, except `backend`), and
 <dir>/radark.toml for the dispatcher (no run_dir: the run directory is the default <dir>/.radark). With --reviewer
 also <dir>/repos/qa, a reviewer team (kind `reviewer`, `reviews = ["app"]`, change reviewer-team-kind) with a tiny
-CLAUDE.md. Never touches the real hub or teams."""
+CLAUDE.md and its review focus <dir>/qa-focus.md (`review_focus_file`, change generic-reviewer-team). Never touches the real hub or teams."""
 from __future__ import annotations
 
 import argparse
@@ -77,11 +77,17 @@ This is a throw-away sandbox reviewer team, used to test the dispatcher's review
 
 ## Team workflow
 - You are the reviewer team `qa`. You review the finished tasks of the technical team `app` read-only: git
-  log/show/diff and file reads in its repository; to run its tests, `git clone` it into your session temp
-  directory and run `python -m pytest -q` there. Never change the `app` repository.
+  log/show/diff and file reads in its repository; to run something, `git clone` it into your session temp
+  directory and run it there (`python -m pytest -q`). Never change the `app` repository.
+- What you check is your review focus (`qa-focus.md` next to the sandbox configuration); the dispatcher quotes it in
+  your verdict prompt.
 - Answer a review request with `ho respond <ID> --body-file <file>`; the first line is `Verdict: accepted` or
-  `Verdict: rejected`, then your reasons. Reject a change whose tests were weakened or do not test it.
+  `Verdict: rejected`, then your reasons.
 - Notes you want to keep go into this folder only.
+"""
+
+QA_FOCUS = """Check that the change does what the task asks, that every new behaviour of `app` has a test that fails
+without it, and that no existing test was weakened, skipped or rewritten to pass.
 """
 
 BACKLOG = """# Backlog
@@ -178,7 +184,10 @@ id = "qa"
 repo = {toml_str(qa)}
 kind = "reviewer"
 reviews = ["app"]      # an independent read-only review of every finished task of app
+review_focus_file = "qa-focus.md"   # what qa checks (generic-reviewer-team); relative to this file
 """ if qa else ""
+    if qa:
+        (root / "qa-focus.md").write_text(QA_FOCUS, encoding="utf-8")
 
     package_dir = Path(__file__).resolve().parents[1]
     config = f"""# Sandbox configuration written by {Path(__file__).name}

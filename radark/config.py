@@ -45,6 +45,10 @@ class Team:
     profile: str = workflow.DEFAULT_PROFILE  # the team's workflow profile (workflow-profiles D1)
     reviews: list[str] = field(default_factory=list)  # a reviewer: the technical teams it reviews (reviewer R1)
     review_rounds: int = DEFAULT_REVIEW_ROUNDS
+    review_focus: str | None = None  # a reviewer: inline focus text (generic-reviewer-team G1)
+    review_focus_file: Path | None = None  # a reviewer: the focus file, resolved against the configuration file
+    review_focus_name: str | None = None  # the focus file as written in the configuration, for display
+    review_focus_loaded: str | None = None  # the focus file's text read at load: the fallback of a failed re-read
 
 
 @dataclass
@@ -108,13 +112,18 @@ class Config:
     def team_ids(self) -> list[str]:
         return [t.id for t in self.teams]
 
-    def reviewer_of(self, team_id: str) -> Team | None:
-        """The reviewer team whose `reviews` lists `team_id`, or None (reviewer-team-kind R1)."""
-        return next((t for t in self.teams if t.kind == "reviewer" and team_id in t.reviews), None)
+    def reviewers_of(self, team_id: str) -> list[Team]:
+        """The reviewer teams whose `reviews` lists `team_id`, in configuration order (generic-reviewer-team G3)."""
+        return [t for t in self.teams if t.kind == "reviewer" and team_id in t.reviews]
 
-    def review_map(self) -> dict[str, str]:
-        """Reviewed technical team -> its reviewer team; empty without a reviewer (reviewer-team-kind R11)."""
-        return {w: t.id for t in self.teams if t.kind == "reviewer" for w in t.reviews}
+    def review_map(self) -> dict[str, list[str]]:
+        """Reviewed technical team -> its reviewer teams in configuration order; empty without a reviewer (G3)."""
+        out: dict[str, list[str]] = {}
+        for t in self.teams:
+            if t.kind == "reviewer":
+                for w in t.reviews:
+                    out.setdefault(w, []).append(t.id)
+        return out
 
     def readonly_repos(self, team_id: str) -> list[Path]:
         """The repositories a reviewer session may only read: those of the teams it reviews (reviewer R9)."""
@@ -248,7 +257,8 @@ def load(path: str | Path, legacy_note: str | None = None) -> Config:
         profile = t.get("profile")
         if profile is not None and (not isinstance(profile, str) or not profile):
             raise ConfigError(f"team '{tid}': profile must be a workflow profile name, not {profile!r}")
-        teams.append(Team(tid, repo, kind, profile or "", *_review_keys(t, tid, kind)))
+        teams.append(Team(tid, repo, kind, profile or "", *_review_keys(t, tid, kind),
+                          *_focus_keys(t, tid, kind, base)))
 
     _check_reviews(teams)
 
@@ -354,10 +364,50 @@ def _review_keys(t: dict, tid: str, kind: str) -> tuple[list[str], int]:
     return list(dict.fromkeys(reviews)), rounds
 
 
+def _read_focus(path: Path) -> str:
+    """The text of a focus file; OSError / UnicodeDecodeError / ValueError (empty) for the caller to report."""
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        raise ValueError("is empty")
+    return text
+
+
+def _focus_keys(t: dict, tid: str, kind: str, base: Path) -> tuple[str | None, Path | None, str | None, str | None]:
+    """`review_focus` or `review_focus_file` of a reviewer entry, one of the two (generic-reviewer-team G1)."""
+    for key in ("review_focus", "review_focus_file"):
+        if key in t and kind != "reviewer":
+            raise ConfigError(f"team '{tid}': {key} is a setting of a reviewer team (kind = \"reviewer\"), "
+                              f"not of a {kind} team")
+    if "review_focus" in t and "review_focus_file" in t:
+        raise ConfigError(f"team '{tid}': set review_focus or review_focus_file, not both (only one of the two may "
+                          "be set)")
+    if "review_focus" in t:
+        text = t["review_focus"]
+        if not isinstance(text, str) or not text.strip():
+            raise ConfigError(f"team '{tid}': review_focus must be a non-empty string, not {text!r}")
+        return text.strip(), None, None, None
+    if "review_focus_file" in t:
+        name = t["review_focus_file"]
+        if not isinstance(name, str) or not name.strip():
+            raise ConfigError(f"team '{tid}': review_focus_file must be a path to a UTF-8 text file, not {name!r}")
+        path = (base / name).resolve()
+        if not path.is_file():
+            raise ConfigError(f"team '{tid}': review_focus_file '{path}' does not exist")
+        try:
+            text = _read_focus(path)
+        except UnicodeDecodeError:
+            raise ConfigError(f"team '{tid}': review_focus_file '{path}' cannot be read as UTF-8") from None
+        except ValueError:
+            raise ConfigError(f"team '{tid}': review_focus_file '{path}' is empty") from None
+        except OSError as exc:
+            raise ConfigError(f"team '{tid}': review_focus_file '{path}' cannot be read: {exc}") from None
+        return None, path, name, text
+    return None, None, None, None
+
+
 def _check_reviews(teams: list[Team]) -> None:
-    """Every reviewed team is a configured technical team with one reviewer (reviewer-team-kind R1)."""
+    """Every reviewed team is a configured technical team; several reviewers per team are allowed (G3)."""
     kinds = {t.id: t.kind for t in teams}
-    by: dict[str, str] = {}
     for t in teams:
         for w in t.reviews:
             if w not in kinds:
@@ -365,22 +415,78 @@ def _check_reviews(teams: list[Team]) -> None:
             if kinds[w] != "technical":
                 raise ConfigError(f"team '{t.id}': reviews '{w}', which is a {kinds[w]} team; a reviewer reviews "
                                   "technical teams only")
-            if w in by:
-                raise ConfigError(f"team '{w}' is reviewed by two reviewers ('{by[w]}' and '{t.id}'); one reviewer "
-                                  "per technical team")
-            by[w] = t.id
+
+
+def focus_source(cfg: Config, team: Team) -> str | None:
+    """Where a reviewer's focus comes from, for display: the file as configured, `inline`, `profile <name>`, or None
+    without a focus (generic-reviewer-team G4)."""
+    if team.review_focus_file is not None:
+        return team.review_focus_name or str(team.review_focus_file)
+    if team.review_focus:
+        return "inline"
+    if "review-focus" in cfg.profile_of(team.id).templates:
+        return f"profile {cfg.profile_of(team.id).name}"
+    return None
+
+
+def review_focus(cfg: Config, team_id: str, values: dict[str, str] | None = None,
+                 problem=None) -> tuple[str, str] | None:
+    """The reviewer's focus as (text, source) when a verdict prompt is built: its `review_focus`, its
+    `review_focus_file` read now (the load-time text and a `problem` call when the re-read fails), else its
+    profile's `review-focus` template rendered with `values`; None without a focus (G1)."""
+    try:
+        team = cfg.team(team_id)
+    except KeyError:
+        return None
+    if team.kind != "reviewer":
+        return None
+    if team.review_focus_file is not None:
+        try:
+            text = _read_focus(team.review_focus_file)
+        except (OSError, ValueError) as exc:
+            if problem:
+                problem(f"team '{team_id}': review_focus_file '{team.review_focus_file}' could not be read again "
+                        f"({exc}); the text read at start is used")
+            text = team.review_focus_loaded or ""
+        return (text, focus_source(cfg, team)) if text else None
+    if team.review_focus:
+        return team.review_focus, "inline"
+    profile = cfg.profile_of(team_id)
+    if "review-focus" in profile.templates:
+        try:
+            text = profile.render("review-focus", values or {}).strip()
+        except (KeyError, ValueError, workflow.ProfileError) as exc:
+            if problem:
+                problem(f"team '{team_id}': the review-focus template of profile '{profile.name}' failed: {exc}")
+            return None
+        return (text, f"profile {profile.name}") if text else None
+    return None
 
 
 def review_notes(cfg: Config) -> list[str]:
-    """Notes of `check` that are not errors: a reviewer that reviews no team (reviewer-team-kind R10)."""
-    return [f"Note: reviewer team '{t.id}' reviews no team (reviews is empty); it only handles handovers addressed "
-            "to it" for t in cfg.teams if t.kind == "reviewer" and not t.reviews]
+    """Notes of `check`, `dry-run` and the start summary that are not errors: a reviewer that reviews no team
+    (reviewer-team-kind R10), a reviewer without a review focus (generic-reviewer-team G4)."""
+    notes = [f"Note: reviewer team '{t.id}' reviews no team (reviews is empty); it only handles handovers addressed "
+             "to it" for t in cfg.teams if t.kind == "reviewer" and not t.reviews]
+    notes += [f"Warning: reviewer team '{t.id}' has no review focus (review_focus, review_focus_file or a "
+              "review-focus template in its profile); it reviews only against the task and the rules the work had "
+              "to follow" for t in cfg.teams if t.kind == "reviewer" and t.reviews and focus_source(cfg, t) is None]
+    return notes
 
 
 def review_lines(cfg: Config) -> list[str]:
-    """`Review: app -> qa (up to 3 rounds)` per reviewed team, for the start summary and dry-run (R10)."""
-    return [f"Review: {w} -> {t.id} (up to {t.review_rounds} round{'' if t.review_rounds == 1 else 's'})"
-            for t in cfg.teams if t.kind == "reviewer" for w in t.reviews]
+    """`Review: app -> qa (focus: qa-focus.md, up to 3 rounds), security (focus: inline, up to 2 rounds)` per
+    reviewed team, for `check`, the start summary and dry-run (generic-reviewer-team G4)."""
+    lines = []
+    for worker, reviewers in cfg.review_map().items():
+        parts = []
+        for rid in reviewers:
+            t = cfg.team(rid)
+            src = focus_source(cfg, t)
+            rounds = f"up to {t.review_rounds} round{'' if t.review_rounds == 1 else 's'}"
+            parts.append(f"{rid} ({f'focus: {src}' if src else 'no focus'}, {rounds})")
+        lines.append(f"Review: {worker} -> {', '.join(parts)}")
+    return lines
 
 
 def _workflow(cfg: Config, section, base: Path) -> None:
@@ -463,6 +569,7 @@ def summary(cfg: Config, version: str, ho: str | None = None, login: str | None 
         lines.append(f"  {t.id:<22} {t.kind:<9} {t.profile:<9} {t.repo}"
                      + (f"  (reviews {', '.join(t.reviews)})" if t.kind == "reviewer" and t.reviews else ""))
     lines += review_lines(cfg)
+    lines += [n for n in review_notes(cfg) if n.startswith("Warning:")]
     if cfg.triage:
         lines.append(f"Triage: questions of {', '.join(cfg.triage.teams)} -> {cfg.triage.team}")
     custom = [n for n in dict.fromkeys(t.profile for t in cfg.teams) if n not in workflow.BUILTINS]

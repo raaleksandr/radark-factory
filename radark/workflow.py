@@ -18,7 +18,9 @@ BUILTINS = ("openspec", "plain")
 DEFAULT_PROFILE = "openspec"
 DEFAULT_DIR = "workflows"
 PHASES = ("propose", "apply", "archive")  # the work phases a profile may declare; apply is required
-TEMPLATES = ("propose", "apply", "apply-returned", "review", "archive", "act", "wrap-up-apply", "standing-rule")
+TEMPLATES = ("propose", "apply", "apply-returned", "review", "archive", "act", "wrap-up-apply", "standing-rule",
+             "review-focus")
+OPTIONAL_TEMPLATES = ("review-focus",)  # never required, not shipped by the built-ins (generic-reviewer-team G1)
 # the `$name` variables a template may use (design D3); README "Template variables" lists exactly these
 VARIABLES = ("handover", "title", "phase", "team", "expects", "change", "change_ref", "return_comment", "hub_sync",
              "closing", "apply_no_archive", "apply_local_todo", "blocked_note", "review_local_todo", "team_decides",
@@ -351,6 +353,11 @@ def load_profile(name: str, directory: Path | None = None) -> Profile:
                                + (f" (not in the built-in profile '{base}' either)" if base else ""))
         templates[t] = _template(text, f"built-in profile '{base}': {t}.md")
         sources[t] = None
+    for t in OPTIONAL_TEMPLATES:  # an override file or a file of a user profile only
+        path = own / f"{t}.md" if own is not None else None
+        if path is not None and path.is_file():
+            templates[t] = _template(path.read_text(encoding="utf-8"), str(path))
+            sources[t] = str(path)
     closing_text = {}
     for fallback in ("plain", settings["based_on"]):
         if fallback and name not in BUILTINS:

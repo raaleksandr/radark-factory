@@ -60,11 +60,11 @@ def simulate(teams: list[tuple[str, str]], inboxes: dict[str, dict], shows: dict
              goal: bool = False, idle_ask: bool = False, product: str | None = None,
              skip: set[str] = frozenset(), phases: dict[str, tuple[str, ...]] | None = None,
              paused: dict[str, str] | None = None, goal_work: set[str] = frozenset(),
-             reviews: dict[str, str] | None = None, gates: dict[str, list] | None = None) -> Forecast:
+             reviews: dict[str, list[str]] | None = None, gates: dict[str, list] | None = None) -> Forecast:
     """The next `steps` steps of a run on this snapshot; `skip`: items the next loop would escalate (as in dry-run);
     `phases`: team -> its workflow profile's work phases (workflow-profiles D6); `paused`: handover ID -> reason for
     the items a goal run gives no session, listed apart instead of as steps, and `goal_work`: the goal run's goal work,
-    picked first (goal-run-keeps-paused-work-paused D5, D6); `reviews`: reviewed team -> reviewer team and `gates`:
+    picked first (goal-run-keeps-paused-work-paused D5, D6); `reviews`: reviewed team -> its reviewer teams and `gates`:
     the tasks waiting for a reviewer's verdict now (reviewer-team-kind R10). The inputs are not changed."""
     inboxes, shows, records = copy.deepcopy(inboxes), copy.deepcopy(shows), copy.deepcopy(records)
     held = copy.deepcopy(held or {})
@@ -106,7 +106,7 @@ def simulate(teams: list[tuple[str, str]], inboxes: dict[str, dict], shows: dict
 
 def review_request(inboxes: dict, shows: dict, task: str, worker: str, reviewer: str, at: str) -> str:
     """A predicted review request from `worker` to `reviewer` for `task` (reviewer-team-kind R10); returns its ID."""
-    rid = f"{task}/review"
+    rid = f"{task}/review/{reviewer}"
     title = "Review: " + (shows.get(task, {}).get("title") or "")
     h = {"id": rid, "title": title, "from": worker, "to": [reviewer], "expects": "response", "status": "open",
          "tags": [sel.REVIEW_TAG], "refs": [task], "created": at, "last_activity": at, "events": []}
@@ -117,7 +117,7 @@ def review_request(inboxes: dict, shows: dict, task: str, worker: str, reviewer:
 
 
 def apply_outcome(cand: sel.Candidate, kinds: dict[str, str], inboxes: dict, shows: dict, records: dict,
-                  held: dict, at: str, notes: list[str], reviews: dict[str, str] | None = None,
+                  held: dict, at: str, notes: list[str], reviews: dict[str, list[str]] | None = None,
                   gates: dict[str, list] | None = None) -> str:
     """Edit the copies as after a successful session of `cand` at time `at` (design D3); returns the outcome text."""
     hid, team = cand.handover, cand.team
@@ -128,8 +128,14 @@ def apply_outcome(cand: sel.Candidate, kinds: dict[str, str], inboxes: dict, sho
         drop(inboxes, team, "action_required", hid)
         show["status"] = "closed"
         refs = [r for r in show.get("refs") or [] if r in gates]
-        for task in refs:
-            gates.pop(task, None)
+        left: list[str] = []
+        for task in refs:  # only this reviewer's entry; the others still gate (generic-reviewer-team G4)
+            gates[task] = [e for e in gates[task] if e.get("request") != hid and e.get("reviewer") != team]
+            left += [e["reviewer"] for e in gates[task]]
+            if not gates[task]:
+                gates.pop(task)
+        if left:
+            return f"accepted; waits for {', '.join(dict.fromkeys(left))}"
         sender = shows.get(refs[0], {}).get("from") if refs else None
         return f"accepted; {sender} reviews" if sender in kinds else "accepted"
     show = shows.setdefault(hid, {"id": hid, "title": cand.title, "status": "open", "events": []})
@@ -177,17 +183,18 @@ def apply_outcome(cand: sel.Candidate, kinds: dict[str, str], inboxes: dict, sho
         event(show, at, sender, "close")
         show["status"] = "closed"
         return "finished and auto-closed"
-    reviewer = reviews.get(team) if kinds.get(team) == "technical" and action == "done" else None
-    if reviewer:  # the dispatcher sends a review request; the sender reviews after the verdict (reviewer R10)
-        rid = review_request(inboxes, shows, hid, team, reviewer, at)
-        gates[hid] = [{"team": team, "reviewer": reviewer, "state": "requested", "request": rid}]
+    reviewers = list(reviews.get(team) or []) if kinds.get(team) == "technical" and action == "done" else []
+    if reviewers:  # one review request per reviewer; the sender reviews after every verdict (generic G4)
+        gates[hid] = [{"team": team, "reviewer": r, "state": "requested",
+                       "request": review_request(inboxes, shows, hid, team, r, at)} for r in reviewers]
+    reviewer = (", ".join(reviewers) + (" review" if len(reviewers) > 1 else " reviews")) if reviewers else None
     if sender in kinds:
         inboxes.setdefault(sender, {}).setdefault("to_review", []).append(
             {"id": hid, "title": show.get("title") or cand.title, "from": sender, "expects": cand.expects,
              "last_activity": at})
-        return f"finished; {reviewer} reviews (verdict)" if reviewer else f"finished; {sender} reviews"
+        return f"finished; {reviewer} (verdict)" if reviewer else f"finished; {sender} reviews"
     if reviewer:
-        return f"finished; {reviewer} reviews (verdict)"
+        return f"finished; {reviewer} (verdict)"
     notes.append(f"{hid} waits for {sender or 'its author'} (not a configured team): no review step")
     return f"finished; waits for {sender or 'its author'}"
 

@@ -69,8 +69,11 @@ profile in the team's `CLAUDE.md`, so a session started by hand works the same w
 A team of kind `reviewer` (its own folder and `CLAUDE.md`, `reviews = ["app"]`) reviews every finished task of the
 technical teams it lists, read-only, before the sender's review: the dispatcher sends it a review request after each
 `done`, the reviewer answers `Verdict: accepted` or `Verdict: rejected` with reasons, the verdict is commented on the
-task, and a rejection goes back to the technical team like a return. The sender (for example `product`) reviews only
-after an accepted verdict and sees it in its prompt. See "Reviewer team" in [radark/README.md](radark/README.md).
+task, and a rejection goes back to the technical team like a return. The reviewer kind is generic: the engine keeps
+only the mechanics of review, and *what* a reviewer checks (tests, UI/UX, security, ...) is its configured focus
+(`review_focus` or `review_focus_file`). A technical team may have several reviewers (for example `qa` and
+`security`); the sender (for example `product`) reviews only after every reviewer accepted and sees every verdict in
+its prompt. See "Reviewer team" in [radark/README.md](radark/README.md).
 
 ## Quick start
 

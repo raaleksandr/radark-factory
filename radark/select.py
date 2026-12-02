@@ -331,10 +331,11 @@ def review_state(show: dict, worker: str, reviewer: str, sent: list[dict], recor
     return {**entry, "state": state, "request": h["id"]}
 
 
-def review_gates(teams: list[tuple[str, str]], reviews: dict[str, str], inboxes: dict[str, dict],
+def review_gates(teams: list[tuple[str, str]], reviews: dict[str, list[str]], inboxes: dict[str, dict],
                  shows: dict[str, dict], sent: dict[str, list[dict]], records: dict[str, dict]) -> dict[str, list[dict]]:
     """Tasks in a sender's `to_review` whose review is not open yet (R6): task -> [entries of `review_state`], one
-    per reviewed recipient whose record is the item's; empty without a reviewer (R11)."""
+    per reviewer of the reviewed recipient whose record is the item's that has not accepted its latest `done`
+    (generic-reviewer-team G3); empty without a reviewer (R11). `reviews`: reviewed team -> its reviewer teams."""
     gates: dict[str, list[dict]] = {}
     if not reviews:
         return gates
@@ -347,9 +348,10 @@ def review_gates(teams: list[tuple[str, str]], reviews: dict[str, str], inboxes:
             worker = rec["team"]
             if worker not in (show.get("to") or [worker]):
                 continue
-            entry = review_state({**show, "id": hid}, worker, reviews[worker], sent.get(worker) or [], records)
-            if entry:
-                gates.setdefault(hid, []).append(entry)
+            for reviewer in reviews[worker]:
+                entry = review_state({**show, "id": hid}, worker, reviewer, sent.get(worker) or [], records)
+                if entry:
+                    gates.setdefault(hid, []).append(entry)
     return gates
 
 
@@ -373,7 +375,7 @@ def quoted_verdicts(show: dict, workers: list[str]) -> str | None:
 def candidates(teams: list[tuple[str, str]], inboxes: dict[str, dict], shows: dict[str, dict],
                records: dict[str, dict], held: dict[str, list] | None = None,
                phases: dict[str, tuple[str, ...]] | None = None, skip=None,
-               skipped: list[Candidate] | None = None, reviews: dict[str, str] | None = None,
+               skipped: list[Candidate] | None = None, reviews: dict[str, list[str]] | None = None,
                gates: dict[str, list] | None = None) -> list[Candidate]:
     """teams: (id, kind) in configuration order; inboxes: team -> `ho inbox --json`;
     phases: team -> the work phases of its workflow profile (default: propose, apply, archive); a team without an
@@ -383,7 +385,7 @@ def candidates(teams: list[tuple[str, str]], inboxes: dict[str, dict], shows: di
     by the sender releases a held item for one session per return (no-loop N1), and a cut session resumes once;
     skip: handover IDs paused in a goal run, which yield no candidate of any kind (paused-work D3); the candidates
     they would have yielded are appended to `skipped` when given;
-    reviews: reviewed team -> reviewer team; gates: `review_gates` (reviewer-team-kind R6, R7)."""
+    reviews: reviewed team -> its reviewer teams; gates: `review_gates` (reviewer-team-kind R6, R7)."""
     found = _candidates(teams, inboxes, shows, records, held, phases, reviews or {}, gates or {})
     if not skip:
         return found

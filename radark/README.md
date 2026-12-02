@@ -30,7 +30,8 @@ given, whatever its name. Configuration keys are the same for both names.
 | `ho`, `claude` | command name on `PATH`, or a list such as `["python", "D:\\...\\ho.py"]` |
 | `owner_team` | hub team of the human owner, default `owner`; escalation handovers go there. It must be a hub team (`ho teams`) and must not be in `[[teams]]`; `run` / `dry-run` refuse to start otherwise |
 | `[[teams]]` `id`, `repo`, `kind`, `profile` | in priority order; `kind = "technical"` (the work phases of its profile: propose / apply / archive for `openspec`, apply only for `plain`) or `"product"` (act on handovers) or `"reviewer"` (an independent read-only review of every finished task of the technical teams it lists in `reviews`; see **Reviewer team**); `profile`: the team's workflow profile, default `[workflow] profile` (see **Workflow profiles**) |
-| `[[teams]]` `reviews`, `review_rounds` | a reviewer team only: `reviews = ["app"]`, the configured technical teams it reviews (one reviewer per technical team; empty or missing: it only handles handovers addressed to it, a note in `dry-run`); `review_rounds` 3 (integer ≥ 1: rejected verdicts per task before the owner is asked). Errors stop with exit 2: a reviewed team that is not configured or not `technical`, a team reviewed twice, either key on another kind |
+| `[[teams]]` `reviews`, `review_rounds` | a reviewer team only: `reviews = ["app"]`, the configured technical teams it reviews (a technical team may have several reviewers; empty or missing: it only handles handovers addressed to it, a note in `dry-run`); `review_rounds` 3 (integer ≥ 1: rejected verdicts of this reviewer per task before the owner is asked). Errors stop with exit 2: a reviewed team that is not configured or not `technical`, either key on another kind |
+| `[[teams]]` `review_focus`, `review_focus_file` | a reviewer team only, one of the two: what the reviewer checks, quoted in its verdict prompt. `review_focus`: inline text (non-empty); `review_focus_file`: a UTF-8 file relative to the configuration file, read again for each verdict prompt (a failed re-read uses the text read at start and prints a problem). Without either, the reviewer's workflow profile may supply a `review-focus` template; with no focus at all `check`, `dry-run` and the start summary warn. Errors stop with exit 2: either key on another kind, both set, `review_focus` not a non-empty string, the file missing, not UTF-8 or empty |
 | `[workflow]` `profile`, `dir` | the pipeline-wide workflow profile, default `openspec` (built-in: `openspec`, `plain`); the profile directory for prompt overrides and user-defined profiles, default `workflows` next to the config file (may be absent; a `dir` given explicitly must exist). See **Workflow profiles** |
 | `[launch]` `permission_mode`, `extra_args` | default `auto`; `bypassPermissions` and `--bare` are refused |
 | `[answers]` `default`, `escalation_keywords` | the "choose the best variant" text; words that send a question to the owner (matched at a word start, case-insensitive, `ё` = `е`; the defaults include Russian stems such as `удал`, `пуш`, `депло`, `оплат`) |
@@ -238,6 +239,8 @@ its profile's `act`, `review` and standing-rule texts; its kind decides its phas
 team on it; the other templates stay built-in. Templates: `propose`, `apply` (a new handover), `apply-returned` (a
 handover returned to the team), `review`, `archive`, `act`, `wrap-up-apply` (the end of the wrap-up text of an apply
 session at its time limit) and `standing-rule` (the "you are run unattended" rule at the end of every item prompt).
+An optional template `review-focus` (never required, not shipped by the built-in profiles) is the review focus of a
+reviewer team on that profile that sets neither `review_focus` nor `review_focus_file` (see **Reviewer team**).
 The built-in texts are in `radark/workflows/<profile>/` of the installed package; copy one as a start. A directory
 named like a built-in profile holds only overrides: a `profile.toml` there, or a `.md` file that is not a template
 name, is refused. The core adds the parts that do not depend on the profile itself: the `Handover <ID> ("<title>").
@@ -729,9 +732,12 @@ escalation.
 
 ## Reviewer team
 
-A session that writes a change can also rewrite its own tests so that they pass. A team of kind `reviewer` is an
-independent judge: its own folder, its own instructions (`CLAUDE.md`), read-only access to the repositories of the
-technical teams it reviews. It checks **every** finished task of those teams before the sender's review.
+A session that writes a change can also rewrite its own tests so that they pass, or miss what a specialist would
+see. A team of kind `reviewer` is an independent judge: its own folder, its own instructions (`CLAUDE.md`), read-only
+access to the repositories of the technical teams it reviews. It checks **every** finished task of those teams before
+the sender's review. The kind is generic: the engine owns only the mechanics (read-only rules, the review request,
+the verdict format, the return on rejection, the rounds limit); *what* a reviewer checks — tests, UI/UX, security —
+is its configured **review focus**. A technical team may have several reviewers, each with its own focus.
 
 ```toml
 [[teams]]
@@ -746,40 +752,68 @@ kind = "technical"
 
 [[teams]]
 id = "qa"
-repo = '<reviewer folder>'
+repo = '<qa folder>'
 kind = "reviewer"
 reviews = ["app"]        # the technical teams it reviews
-review_rounds = 3        # optional: rejected verdicts per task before the owner is asked
+review_rounds = 3        # optional: rejected verdicts of qa per task before the owner is asked
+review_focus_file = "reviewers/qa-focus.md"   # what qa checks; relative to this configuration file
+
+[[teams]]
+id = "security"
+repo = '<security folder>'
+kind = "reviewer"
+reviews = ["app"]        # a second reviewer of the same team
+review_rounds = 2
+review_focus = "Look for secrets in the diff, unsafe input handling and new dependencies."
 ```
 
-The start summary and `dry-run` show `Review: app -> qa (up to 3 rounds)`. A pipeline without a reviewer works exactly
-as before. The cycle uses only existing `ho` commands:
+**Review focus.** The verdict prompt always asks to review the work against the task and the rules it had to follow
+(the instructions named in the request) and quotes the reviewer's focus with its source: `review_focus` (inline text),
+else the content of `review_focus_file` as read when the prompt is built (edit it during a run to sharpen later
+reviews; it is plain text, `$` needs no escaping), else the `review-focus` template of the reviewer's workflow profile
+(`<profile dir>/<profile>/review-focus.md`, a `string.Template` with the usual variables). The team key comes before
+the profile template because it is the more specific setting. The reviewer's own `CLAUDE.md` adds detail. A reviewer
+with no focus is valid: it reviews only against the task and the rules, and `check`, `dry-run` and the start summary
+print `Warning: reviewer team 'qa' has no review focus (...)`. The review request on the hub never carries the focus.
 
-1. **Review request.** When `app` records `done` on a task, the dispatcher (no session) sends a review request in
-   `app`'s name: `ho new --to qa --expects response --tag review --ref <task> --title "Review: <task title>"`. Its
+The start summary, `check` and `dry-run` show one line per reviewed team with every reviewer, the source of its focus
+(the file as configured, `inline`, `profile <name>` or `no focus`) and its rounds limit:
+`Review: app -> qa (focus: reviewers/qa-focus.md, up to 3 rounds), security (focus: inline, up to 2 rounds)`. A
+pipeline without a reviewer works exactly as before. The cycle uses only existing `ho` commands:
+
+1. **Review request.** When `app` records `done` on a task, the dispatcher (no session) sends each of `app`'s reviewers
+   its own review request in `app`'s name: `ho new --to qa --expects response --tag review --ref <task> --title "Review: <task title>"`. Its
    body names the task, the repository, the commit range (from the branch head when the task's first session began to
    the head now; a later round also names the range since the previous round and the previous rejection's reasons)
-   and the technical team's `CLAUDE.md` / `AGENTS.md` as the rules the work had to follow. One request per `done`: a
-   request newer than the latest `done` exists on the hub, so a restart neither loses nor repeats a round. Console:
+   and the technical team's `CLAUDE.md` / `AGENTS.md` as the rules the work had to follow; it names no subject of
+   review. One request per reviewer per `done`: checked per reviewer on the hub (a request to that reviewer newer than
+   the latest `done`), so a restart neither loses nor repeats a request of any reviewer. Console:
    `app HO-…: done; review request HO-… sent to qa (round 1)`; run log `review_requested`.
-2. **Verdict session.** The request is `qa`'s work in phase `verdict`. The prompt asks for a read-only review (does the
-   work do what the task asks, do the tests really test it) and an answer with `ho respond <request> --body-file
-   <file>` whose first line is `Verdict: accepted` or `Verdict: rejected`, then the reasons. The reviewer does not act on
+2. **Verdict session.** The request is `qa`'s work in phase `verdict`. The prompt asks for a read-only review against
+   the task and the rules, quotes `qa`'s focus, and asks for an answer with `ho respond <request> --body-file
+   <file>` whose first line is `Verdict: accepted` or `Verdict: rejected`, then the reasons. Two reviewers of one
+   repository run one after the other. The reviewer does not act on
    the task's handover. Other handovers addressed to `qa` get ordinary `act` sessions with the same read-only rules.
 3. **Verdict on the hub.** The dispatcher comments the verdict on the task in `app`'s name (`Reviewer qa verdict (round
    1, HO-…): accepted` and the reasons), closes the answered request and logs `review_verdict`. An answer without a
    verdict line is returned to `qa` once (`ho return <request> --to qa`); a second one, or a declined request, is
    escalated to the owner.
-4. **Review gate.** The sender (`product`) gets its `review` session only after an `accepted` verdict newer than
-   `app`'s latest `done`; its review prompt quotes every verdict under **Independent review**. Until then the task is
-   shown as `HO-… (app) waits for the reviewer's verdict (qa, HO-…, requested)` (states `missing`, `requested`,
+4. **Review gate.** The sender (`product`) gets its `review` session only after **every** reviewer of `app` has an
+   `accepted` verdict newer than `app`'s latest `done`; its review prompt quotes every verdict under **Independent
+   review**. Until then the task is shown as `HO-… (app) waits for the reviewer's verdict (security, HO-…, requested)`,
+   one entry per reviewer that has not accepted (states `missing`, `requested`,
    `answered`, `rejected`, `escalated`): once on the console per change, and as `Held (waits for the reviewer's
    verdict): …` in `dry-run` and `status`.
-5. **Rejected verdict.** The task goes back to `app` like a return, made by the dispatcher in the sender's name
-   (`ho return <task> --to app`, the reviewer's reasons as the return comment); `app`'s next `done` starts the next round.
-   After `review_rounds` rejections the task is escalated to the owner instead. A sender that is not a configured team
-   (the owner) is never acted for: the verdict comment is the result. A task that was already closed (auto-close) is
-   still reviewed; its verdict is only commented.
+5. **Rejected verdict.** When any reviewer rejects, the dispatcher waits until every reviewer of `app` has answered
+   that `done`, then returns the task to `app` **once**, like a return made by the dispatcher in the sender's name
+   (`ho return <task> --to app`, every rejecting reviewer's round and reasons in the return comment); a return newer
+   than the `done` on the hub means it is settled, also across a restart. `app`'s next `done` starts the next round for
+   every reviewer. Rounds and rejections are counted per reviewer: when a rejecting reviewer has rejected the task as
+   many times as its `review_rounds`, the task is escalated to the owner instead, quoting every rejection (a reviewer
+   that accepted is asked again after another's rejection without using up its rounds). A sender that is not a
+   configured team (the owner) is never acted for: the verdict comments are the result, and `status` shows `Rejected by
+   qa, security: HO-… (app) waits for <sender>`. A task that was already closed (auto-close) is still reviewed; its
+   verdicts are only commented.
 6. **No pass-through.** A reviewer session that stalls, crashes or runs out of time follows the usual no-progress,
    stall and escalation rules on the review request; the gate stays shut until there is an `accepted` verdict.
 
@@ -803,7 +837,8 @@ and the request is escalated to the owner. The dispatcher never repairs the repo
 reviewer session and a session in a repository it reviews never run at the same time.
 
 `plan` predicts the cycle: `app apply (finished; qa reviews (verdict))`, `qa verdict (accepted; product reviews)`,
-then `product review`.
+then `product review`; with two reviewers `app apply (finished; qa, security review (verdict))`, `qa verdict
+(accepted; waits for security)`, `security verdict (accepted; product reviews)`, then `product review`.
 
 
 ## How it decides
