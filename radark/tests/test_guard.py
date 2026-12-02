@@ -530,7 +530,8 @@ def test_checks_reviewer_writes_stay_denied(review, command):
 
 def test_checks_reviewer_xargs_and_edits(review):
     assert ro_env(review, checks(review), "git ls-files | xargs " + LEDGER) is None
-    decision, _, rule = guard.decide({"cwd": str(review["qa"]), **edit("Write", review["app"] / "src" / "cache.py")}, checks(review))
+    data = {"cwd": str(review["qa"]), **edit("Write", review["app"] / "src" / "cache.py")}
+    decision, _, rule = guard.decide(data, checks(review))
     assert (decision, rule) == ("deny", "readonly")
 
 
@@ -552,3 +553,127 @@ def test_reason_lists_long_allow_lists_cut(review):
     listed = reason.split("allowed for this reviewer: ", 1)[1].split("; to run a check", 1)[0]
     assert len(listed) <= guard.REASON_ALLOW_MAX + 1 and listed.endswith("…")
     assert ro_env(review, checks(review, many), "make target-039 -n") is None
+
+
+# ---- live line shapes of a strict reviewer (reviewer-readonly-mode M8-M10, product return of HO-20261202-liws)
+
+TWO_B = ('git show a1 b2 c3 --format="== %h" -- \':/*.test.ts\' \':/*.spec.ts\' | grep -E "^-|^==" '
+         '| grep -v "^---"')
+
+
+def shapes(review, clone):
+    qa, app = review["qa"], review["app"]
+    return {
+        "1": (f'cd {clone} && grep -n "x" tests/e2e/package.json; ls ..', qa),
+        "2a": ('git show HEAD:docs/x.md | grep -n "y" | head -20', app),
+        "2b": (TWO_B, app),
+        "3": (f'grep -h -i "x" {qa}/verdicts/*.md; git log --format="%h %s" A..HEAD -- f.json | cut -c1-80; '
+              'git show HEAD:p/f', app),
+        "4": (f'mkdir -p {clone}/node_modules && cp -rL {app}/node_modules/typescript {clone}/node_modules/', app),
+    }
+
+
+@pytest.mark.parametrize("key", ["1", "2a", "2b", "3", "4"])
+def test_strict_reviewer_live_line_shapes_pass(review, key):
+    clone = review["temp"] / "r1"
+    (clone / "tests" / "e2e").mkdir(parents=True)
+    command, cwd = shapes(review, clone)[key]
+    assert ro(review, shell(command), cwd=cwd) is None, command
+
+
+def real_layout(tmp_path):
+    """The layout of a live run: the session temp `<run>/tmp/<team>`, the clone `<session temp>/qa/r1` with its own
+    `.git` whose `origin` is the reviewed repository."""
+    app = tmp_path / "work" / "app"
+    (app / "docs").mkdir(parents=True)
+    (app / "node_modules" / "typescript").mkdir(parents=True)
+    (app / ".git").mkdir()
+    qa = tmp_path / "work" / "qa"
+    (qa / "verdicts").mkdir(parents=True)
+    run = tmp_path / "pipelines" / "p" / ".radark"
+    temp = run / "tmp" / "qa"
+    clone = temp / "qa" / "r1"
+    (clone / "tests" / "e2e").mkdir(parents=True)
+    (clone / ".git").mkdir()
+    (clone / ".git" / "config").write_text(f'[remote "origin"]\n\turl = {app}\n')
+    env = {"HARNESS_REPO": str(qa), "HARNESS_TEMP": str(temp), "HARNESS_SYSTEM_TEMP": str(tmp_path / "systemp"),
+           "HARNESS_READONLY": str(app), "HARNESS_TEAM": "qa", "HARNESS_RUN_DIR": str(run),
+           "HARNESS_READONLY_MODE": "strict"}
+    return {"qa": qa, "app": app, "temp": temp, "env": env}, clone
+
+
+@pytest.mark.parametrize("key", ["1", "2a", "2b", "3", "4"])
+@pytest.mark.parametrize("slashes", ["native", "forward"])
+def test_strict_reviewer_live_line_shapes_pass_on_the_real_layout(tmp_path, key, slashes):
+    review, clone = real_layout(tmp_path)
+    command, cwd = shapes(review, clone)[key]
+    if slashes == "forward":
+        command = command.replace("\\", "/")
+    assert ro(review, shell(command), cwd=cwd) is None, command
+
+
+@pytest.mark.parametrize("pattern", ['"vitest|jest"', '"a;b"', '"a&&b"', "'x|y'", '"=>"', '"<script"'])
+def test_separators_and_redirects_inside_quotes_are_text(tmp_path, pattern):
+    """The cause of the live denials of shapes 1 and 2a (design M8): v0.11.0 split a line at a `|` / `;` / `&` inside
+    quotes, and the cut segment, not readable, counted as touching the reviewed repository."""
+    review, clone = real_layout(tmp_path)
+    assert ro(review, shell(f"cd {clone} && grep -n {pattern} tests/e2e/package.json; ls .."), cwd=review["qa"]) is None
+    assert ro(review, shell(f"git show HEAD:docs/x.md | grep -n {pattern} | head -20"), cwd=review["app"]) is None
+
+
+@pytest.mark.parametrize("command, tool", [
+    ('echo \\"; rm -rf src; echo \\"', "Bash"),            # escaped quotes: the separators are real
+    ('git log -1 "unclosed; rm -rf src', "Bash"),          # unbalanced: split as before
+    ('cd "{app}\\"; Remove-Item src -Recurse', "PowerShell"),  # PowerShell: a backslash escapes nothing
+    ('grep "x" f > "out|x"', "Bash"),                      # an unquoted redirect stays a write
+    ('git show "HEAD" "$(rm -rf src)"', "Bash"),           # a substitution inside double quotes
+    ('Write-Output "x" | Out-File "a|b"', "PowerShell"),
+])
+def test_quotes_do_not_hide_a_write(review, command, tool):
+    text = command.format(app=review["app"])
+    assert ro(review, shell(text, tool=tool), cwd=review["app"])[0] == "deny", text
+
+
+def test_copy_from_the_reviewed_repo_into_own_places(review):
+    app, temp, qa = review["app"], review["temp"], review["qa"]
+    (temp / "r1").mkdir()
+    for line, tool in ((f"cp -r {app}/src {temp}/r1/", "Bash"),
+                       (f"cp -a --parents src/cache.py {qa}/copy", "Bash"),
+                       (f"cp -t {temp}/r1 src/cache.py", "Bash"),
+                       (f"git ls-files | xargs cp --target-directory={temp}/r1", "Bash"),
+                       (f"mkdir {temp}/a {qa}/b", "Bash"),
+                       (f'Copy-Item -Recurse "{app}/src" -Destination "{temp}/r1"', "PowerShell"),
+                       (f'Copy-Item src/cache.py "{temp}/r1/c.py"', "PowerShell"),
+                       (f'cpi -Path src -Dest:"{temp}/r1" -Recurse', "PowerShell")):
+        assert ro(review, shell(line, tool=tool), cwd=app) is None, line
+
+
+@pytest.mark.parametrize("command, tool", [
+    ("cp {temp}/x {app}/src/cache.py", "Bash"),
+    ("cp src/cache.py copy.py", "Bash"),                  # relative destination in the reviewed repository
+    ("cp -l {app}/src/cache.py {temp}/c.py", "Bash"),     # a hard link: a later write reaches the source
+    ("cp -rs {app}/src {temp}/s", "Bash"),
+    ("cp --link {app}/src/cache.py {temp}/c.py", "Bash"),
+    ("cp -rt {app} {temp}/x", "Bash"),                    # the target in a cluster
+    ("cp {app}/src/cache.py", "Bash"),
+    ("mkdir -p {app}/new", "Bash"),
+    ("mkdir new", "Bash"),
+    ("cp {app}/src/cache.py {temp}/../../../repos/app/x", "Bash"),
+    ("cp -r {app}/src /elsewhere/x", "Bash"),             # outside the reviewer's places
+    ("cp -r {app}/src $DEST", "Bash"),
+    ('Copy-Item "{temp}/x" -Destination "{app}/src"', "PowerShell"),
+    ('Copy-Item src -ToSession $s -Destination "{temp}/x"', "PowerShell"),
+    ("mv {app}/src {temp}/src", "Bash"),
+])
+def test_copy_that_writes_outside_own_places_is_denied(review, command, tool):
+    text = command.format(app=review["app"], temp=review["temp"])
+    assert ro(review, shell(text, tool=tool), cwd=review["app"])[0] == "deny", text
+
+
+def test_copy_through_a_symlink_into_the_reviewed_repo_is_denied(review):
+    link = review["temp"] / "link"
+    try:
+        os.symlink(review["app"], link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not available")
+    assert ro(review, shell(f"cp {review['app']}/src/cache.py {link}/x.py"), cwd=review["app"])[0] == "deny"

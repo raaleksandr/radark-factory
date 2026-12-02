@@ -102,6 +102,54 @@ on the read-only lists and output redirection anywhere in the pipeline denies it
 from a segment that is not a read-only command (a project check script run in place); that is what the checks mode
 is for. This change adds regression tests for the per-segment judgement and does not change it.
 
+### M8. Quotes in a strict reviewer's line (product return of HO-20261202-liws)
+
+The rule split a line at every `|`, `;`, `&`, `&&`, `||` and newline, also inside quotes. `grep -E "^-|^=="` became the
+segments `grep -E "^-` and `^=="`; a cut segment has an unbalanced quote, the tokenizer gives up, and a segment that
+cannot be read counts as touching a reviewed repository and denies the line, wherever it runs. That denied shape 2b
+of the return comment (`git show a1 b2 c3 --format="== %h" -- ':/*.test.ts' ':/*.spec.ts' | grep -E "^-|^==" | grep
+-v "^---"`): neither the pathspecs nor `^---` were the cause. The split now keeps quoted text together, as the shell
+reads it: Bash escapes with `\` outside single quotes, PowerShell with a backtick, so `echo \"; rm -rf src` still has
+a real `;`, and a PowerShell `"C:\dir\"; Remove-Item x` still ends the string at the second quote. With unbalanced
+quotes the old split is used (it can only cut more). Any other mismatch with the shell's quoting (`$'…'`, PowerShell's
+nested `"$(… "…")"`, smart quotes) makes the guard cut more, never less. The output-redirection check (`>`, `tee`,
+`Out-File`, …) looks at the segment without its quoted text, so `grep "=>"` passes and `> "out|x"` is denied.
+
+**Shapes 1 and 2a and the real layout.** Both pass on v0.11.0's guard and on this change, in the `review` fixture and
+in a test with the live layout: the session temp `<run>/tmp/qa` under a run directory outside every repository, the
+clone `<session temp>/qa/r1` with its own `.git` whose `origin` is the reviewed repository, `ls ..` from the clone,
+paths with `\` and with `/` (`test_strict_reviewer_live_line_shapes_pass_on_the_real_layout`). Ruled out: the layout
+(the guard reads no `.git` or `origin`; `..` from the clone resolves into the session temp), the session temp under
+the run directory, and also a run directory inside the reviewed repository (checked by hand: shapes 1-3 still pass;
+shape 4 is then denied, as the session temp directory is part of the reviewed repository and M9 writes only outside it).
+Found cause: the same split. v0.11.0 denies shape 1 as soon as the `grep` pattern holds a `|`, `;` or `&`
+(`grep -n "vitest|jest" …`, denied even in the clone, as an unreadable segment counts as touching), and shape 2a also
+for a `>` or `<` in the pattern (`grep -n "=>"`, cwd in the reviewed repository); the published shapes had their
+patterns neutralised to `"x"` / `"y"`, which hid it. `test_separators_and_redirects_inside_quotes_are_text` covers
+these patterns on the live layout.
+
+### M9. Copying out of a reviewed repository (shape 4)
+
+`mkdir -p <temp>/r1/node_modules && cp -rL <repo>/node_modules/typescript <temp>/r1/node_modules/` reads the reviewed
+repository and writes only into the session temp directory, so it passes now: `cp`, `Copy-Item` (`cpi`, `copy`) and
+`mkdir` (`md`) count as read-only for the reviewed repositories when every path they write lies in the reviewer's
+folder or the session temp directory and in no reviewed repository, from every directory the segment may run in, in
+the raw and the resolved form (a symlink in the temp directory to the repository does not count). The written paths:
+for `cp` the last operand or the `-t` / `--target-directory` value (also under `xargs`, where the sources come from the
+input); for `Copy-Item` `-Destination` (any abbreviation from `-De`, also `-Dest:<path>`) or the second positional
+argument; for `mkdir` each argument. Denied: `cp -l` / `--link` / `-s` / `--symbolic-link` (a link in the temp
+directory would let a later write reach the repository's file), a `-t` inside a cluster (`-rt <dir>`), an unknown or
+unresolved target, `Copy-Item -ToSession` / `-FromSession`, `mv` (it removes the source). The before/after comparison
+still guards it. The deny reason is unchanged; the strict reason and prompt stay v0.11.0's text (M5).
+
+### M10. Command substitution in a pipeline that touches a reviewed repository
+
+Found while testing M8: `git show "$(rm -rf src)"` with the cwd in the reviewed repository passed on v0.11.0, as an
+unresolved word denied only on a line that names the repository. A pipeline that touches a reviewed repository is now
+denied when a segment has a command substitution: `$(`, a backtick, `<(` or `>(` in Bash; `$(` or `@(` in PowerShell
+(a PowerShell backtick is an escape, not a substitution). Plain variables keep their rule. Known limit, left to the
+permission mode and the comparison: a PowerShell script block given to a listed reader (`Where-Object { … }`).
+
 ## Risks / Trade-offs
 
 - A listed prefix with extra words could write (`--check --fix`) → the comparison voids the verdict and escalates;

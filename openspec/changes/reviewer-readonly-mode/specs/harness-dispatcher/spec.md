@@ -69,7 +69,7 @@ A reviewer team's `action_required` handovers SHALL become its work candidates l
 - **THEN** its verdict prompt has the same read-only paragraph as before the read-only mode existed
 
 ### Requirement: Read-only reviewer sessions
-A reviewer session SHALL run in the reviewer team's own folder and MUST NOT change a repository it reviews. The session's hooks MUST deny a file write or edit outside the reviewer's folder and the session temp directory, and a shell command that works in or names a reviewed repository unless every command of it is a read-only command (reading history, diffs and files, or cloning the repository to a place outside it) or, for a reviewer in `checks` mode, a command of its `readonly_allow`, with a reason that names the allowed way. A pipeline SHALL be judged command by command, and output redirection anywhere in it denies it. Before and after each reviewer session, in every read-only mode, the dispatcher SHALL compare each reviewed repository's branch heads and working-tree status; a difference is a violation: it is logged and reported, the session's verdict does not count, and the review request is escalated to the owner. A reviewer session and a session in a repository it reviews MUST NOT run at the same time, and two reviewer sessions that review the same repository MUST NOT run at the same time, so a violation is always attributed to the session that caused it.
+A reviewer session SHALL run in the reviewer team's own folder and MUST NOT change a repository it reviews. The session's hooks MUST deny a file write or edit outside the reviewer's folder and the session temp directory, and a shell command that works in or names a reviewed repository unless every command of it is a read-only command (reading history, diffs and files, cloning the repository to a place outside it, or copying from it with `cp`, `Copy-Item` or `mkdir` whose every written path lies in the reviewer's folder or the session temp directory) or, for a reviewer in `checks` mode, a command of its `readonly_allow`, with a reason that names the allowed way. A pipeline SHALL be judged command by command, a separator or redirection inside quotes being text, and output redirection anywhere in it, or a command substitution in it, denies it. Before and after each reviewer session, in every read-only mode, the dispatcher SHALL compare each reviewed repository's branch heads and working-tree status; a difference is a violation: it is logged and reported, the session's verdict does not count, and the review request is escalated to the owner. A reviewer session and a session in a repository it reviews MUST NOT run at the same time, and two reviewer sessions that review the same repository MUST NOT run at the same time, so a violation is always attributed to the session that caused it.
 
 #### Scenario: Write denied
 - **WHEN** a reviewer session tries to edit a file in `app`'s repository
@@ -90,6 +90,18 @@ A reviewer session SHALL run in the reviewer team's own folder and MUST NOT chan
 #### Scenario: Read-only pipeline of a strict reviewer
 - **WHEN** a strict reviewer runs `git status --porcelain | wc -l` or `git diff --name-only HEAD~1 | grep spec` in `app`'s repository
 - **THEN** the command is not denied
+
+#### Scenario: Separators inside quotes
+- **WHEN** a strict reviewer runs `git show a1 b2 --format="== %h" -- ':/*.test.ts' | grep -E "^-|^==" | grep -v "^---"` in `app`'s repository, or `cd <session temp>/qa/r1 && grep -n "a|b" tests/e2e/package.json; ls ..` in its own clone
+- **THEN** the command is not denied
+
+#### Scenario: Copy into the session temp directory
+- **WHEN** a strict reviewer runs `mkdir -p <session temp>/r1/node_modules && cp -rL <app>/node_modules/typescript <session temp>/r1/node_modules/`
+- **THEN** the command is not denied; `cp` into `app`'s repository, `cp -l` and `cp -s` from it are denied
+
+#### Scenario: Command substitution in the reviewed repository
+- **WHEN** a reviewer runs `git show "$(rm -rf src)"` in `app`'s repository
+- **THEN** the command is denied
 
 ### Requirement: Reporting and predicting the review step
 `check`, the start summary, `dry-run`, `status` and plan mode SHALL show reviewer teams and the teams they review; the start summary and `dry-run` SHALL show, per reviewed team, every reviewer with the source of its focus (the focus file's path, inline text, the profile template, or no focus), its rounds limit and its read-only mode (`strict`, or `checks` with the number of allowed commands); `check` SHALL show the same. A task held by the review gate SHALL be shown as waiting for the reviewers' verdicts with, for every reviewer that has not accepted, the reviewer, the review request and its state. A prediction SHALL treat a reviewed team's `done` as starting a review request for each of its reviewers, assume each reviewer's verdict step accepts, and only then predict the sender's review.

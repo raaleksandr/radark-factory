@@ -92,3 +92,24 @@
   so a test can check the mode a session got.
 - The sandbox's reviewer example uses `git fsck --no-progress` as the commented allowed command: a git subcommand
   that is not on the built-in read-only list and writes nothing.
+
+## 8. Product return of HO-20261202-liws (live line shapes, strict mode)
+
+- [x] 8.1 Guard: split a line at separators outside quotes only (design M8); the output-redirection check ignores
+      quoted text
+- [x] 8.2 Guard: `cp` / `Copy-Item` / `mkdir` writing only into the reviewer's folder or the session temp directory
+      count as read-only for the reviewed repositories; links, unknown targets and `mv` stay denied (M9)
+- [x] 8.3 Guard: a command substitution in a pipeline that touches a reviewed repository is denied (M10)
+- [x] 8.4 `test_guard.py`: the five shapes (1, 2a, 2b, 3, 4) in strict mode on the `review` fixture and on the live
+      layout (session temp under the run directory, clone with `.git` and `origin`, `..`, `\` and `/` paths); quoted
+      separators and redirects; quotes that must not hide a write; copies allowed and denied; a symlink to the
+      repository
+- [x] 8.5 Design M8 (cause of the live denials of shapes 1 and 2a, layout ruled out), M9, M10; delta spec scenarios;
+      `radark/README.md` "Read-only enforcement"
+- [x] 8.6 Full suite via `radark-test-slot`, commit locally, `ho done`
+
+## Notes (apply, product return)
+
+- Shapes 1 and 2a pass on v0.11.0 as published; the live denials came from the `grep` patterns (a `|`, `;`, `&` or
+  `>` inside quotes), which the neutralised shapes no longer had (design M8).
+- The strict deny reason and prompt stay v0.11.0's text; all five shapes now pass, so no case needed a new reason.

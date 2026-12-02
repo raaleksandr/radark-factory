@@ -17,7 +17,10 @@ directory of the segments after it and a literal assignment names its value in l
 How strict it is comes from the reviewer's configuration (reviewer-readonly-mode M4): `HARNESS_READONLY_MODE` is
 `strict` (the default, also when missing or unknown) or `checks`; in checks mode `HARNESS_READONLY_ALLOW` (a JSON array
 of command prefixes) names commands that also count as read-only, matched word by word (M2). An unreadable setting
-means strict: it can only deny more. Output redirection and file writes stay denied in every mode.
+means strict: it can only deny more. Output redirection and file writes stay denied in every mode. A separator or a
+redirect inside quotes is text (M8); `cp`, `Copy-Item` and `mkdir` whose targets all lie in the reviewer's own folder
+or the session temp directory count as read-only for the reviewed repository (M9); a command substitution in a
+pipeline that touches it is denied (M10).
 
 Anything else prints nothing, so the permission mode decides exactly as before. An allow is given only for a single
 simple command (no `;`, `&&`, `||`, `|`, `&`, newline, backtick, `$(`, redirection), so it covers exactly the
@@ -473,6 +476,8 @@ ASSIGN_PS = re.compile(r"""^\$((?:env:)?[A-Za-z_]\w*)\s*=\s*("[^"$`]*"|'[^']*'|[
 ASSIGN_SH = re.compile(r"""^([A-Za-z_]\w*)=("[^"$`]*"|'[^']*'|[^\s"'$`;|&()<>]*)$""")
 VAR_USE = re.compile(r"\$\{((?:env:)?[A-Za-z_]\w*)\}|\$((?:env:)?[A-Za-z_]\w*)", re.IGNORECASE)
 UNRESOLVED = re.compile(r"\$\{?(?:env:)?[A-Za-z_]|\$\(|`", re.IGNORECASE)
+SUBST_SH = re.compile(r"\$\(|`|[<>]\(")
+SUBST_PS = re.compile(r"[$@]\(")
 WRITES_OUTPUT = re.compile(r">|\bout-file\b|\bset-content\b|\badd-content\b|\btee\b|\btee-object\b", re.IGNORECASE)
 
 
@@ -517,9 +522,133 @@ def _branch_readonly(rest: list[str]) -> bool:
     return not names  # `git branch <name>` creates a branch
 
 
-def _segment_readonly(argv: list[str], cwds: list[str], roots: list[str], allow: list[list[str]] | None = None) -> bool:
+def split_line(text: str, tool: str) -> list[str]:
+    """`SEPARATOR.split(text)` that leaves separators inside quotes alone (reviewer-readonly-mode M8):
+    `grep -E "^-|^=="` is one command. Quotes as the shell reads them: Bash escapes with `\\` (not inside single
+    quotes), PowerShell with a backtick. Unbalanced quotes: the plain split, which can only cut more."""
+    bash, parts, buf, quote, i, n = tool != "PowerShell", [], [], None, 0, len(text)
+    escape = "\\" if bash else "`"
+    while i < n:
+        c = text[i]
+        if quote == "'":
+            quote = None if c == "'" else quote
+        elif c == escape and i + 1 < n:
+            buf.append(text[i:i + 2])
+            i += 2
+            continue
+        elif quote == '"':
+            quote = None if c == '"' else quote
+        elif c in "'\"":
+            quote = c
+        else:
+            m = SEPARATOR.match(text, i)
+            if m:
+                parts += ["".join(buf), m.group(0)]
+                buf, i = [], m.end()
+                continue
+        buf.append(c)
+        i += 1
+    if quote:
+        return SEPARATOR.split(text)
+    return parts + ["".join(buf)]
+
+
+QUOTED = re.compile(r"'[^']*'|\"(?:[^\"\\`]|[\\`].)*\"", re.DOTALL)
+
+
+def _unquoted(raw: str) -> str:
+    """A segment without its quoted text, for the output-redirection check: `grep "=>"` redirects nothing. A `$(...)`
+    inside double quotes is denied by the unresolved-word check anyway."""
+    return QUOTED.sub(" ", raw)
+
+
+COPY_NAMES = ("cp", "copy-item", "cpi", "copy")
+MKDIR_NAMES = ("mkdir", "md")
+CP_NO = ("-l", "--link", "-s", "--symbolic-link")  # a link in the temp dir would let a later write reach the source
+
+
+def _only_inside(path: str, places: list[str], roots: list[str], cwds: list[str]) -> bool:
+    """`path` lies in one of `places` (raw and resolved forms, so a symlink to a reviewed repository does not count)
+    and not in a reviewed repository, from every possible cwd."""
+    if not path or UNRESOLVED.search(path):
+        return False
+    target = _native(path)
+    for c in cwds:
+        forms = {_resolve(target, c), os.path.abspath(os.path.join(c, target))}
+        bases = [b for p in places for b in {*_forms(p), _resolve(p, c)}]
+        if not all(any(_inside(f, b) for b in bases) for f in forms) or _in_roots(target, roots, c):
+            return False
+    return True
+
+
+def _copy_targets(name: str, args: list[str]) -> list[str] | None:
+    """The paths a `cp` / `Copy-Item` / `mkdir` writes, or None when they are not known or the command may link."""
+    if name in MKDIR_NAMES:
+        out, i = [], 0
+        while i < len(args):
+            a = args[i]
+            if a in ("-m", "--mode"):
+                i += 1
+            elif not a.startswith("-") or a == "-":
+                out.append(a)
+            i += 1
+        return out or None
+    if name == "cp":
+        plain, target, dashdash, i = [], None, False, 0
+        while i < len(args):
+            a = args[i]
+            if dashdash or not a.startswith("-") or a == "-":
+                plain.append(a)
+            elif a == "--":
+                dashdash = True
+            elif a in CP_NO or (not a.startswith("--") and any(ch in a[1:] for ch in "ls")):
+                return None
+            elif a in ("-t", "--target-directory"):
+                if i + 1 >= len(args):
+                    return None
+                target, i = args[i + 1], i + 1
+            elif a.startswith("--target-directory="):
+                target = a.split("=", 1)[1]
+            elif a.startswith("-t") and not a.startswith("--"):
+                target = a[2:]
+            elif not a.startswith("--") and "t" in a[1:]:
+                return None  # `-rt <dir>`: the target in a cluster, not worth guessing
+            elif a == "-S" or a == "--suffix":
+                i += 1
+            i += 1
+        if target is not None:
+            return [target]  # sources may come from `xargs`
+        return [plain[-1]] if len(plain) >= 2 else None
+    # Copy-Item (`cpi`, `copy`): `-Destination` (any abbreviation from `-de`), else the second positional argument
+    plain, dest, named_path, i = [], None, False, 0
+    while i < len(args):
+        a, low = args[i], args[i].lower()
+        key, colon, inline = low.partition(":") if low.startswith("-") else ("", "", "")
+        if key and "-destination".startswith(key) and len(key) >= 3:
+            if colon:
+                dest = (tokens(args[i].split(":", 1)[1]) or [""])[0]
+            else:
+                dest = args[i + 1] if i + 1 < len(args) else None
+            i += 0 if colon else 1
+        elif key and any(f"-{p}".startswith(key) and len(key) >= 3 for p in ("tosession", "fromsession")):
+            return None
+        elif key and any(f"-{p}".startswith(key) and len(key) >= 3
+                         for p in ("path", "literalpath", "filter", "include", "exclude", "credential")):
+            named_path = named_path or key.startswith(("-pa", "-li"))
+            i += 0 if colon else 1
+        elif not key:
+            plain.append(a)
+        i += 1
+    if dest is None:
+        dest = plain[0 if named_path else 1] if len(plain) > (0 if named_path else 1) else None
+    return [dest] if dest else None
+
+
+def _segment_readonly(argv: list[str], cwds: list[str], roots: list[str], allow: list[list[str]] | None = None,
+                      own: list[str] | None = None) -> bool:
     """One command of a shell line only reads (the read-only allowlist of design R9), or, in checks mode, starts with
-    an allow entry of the reviewer (reviewer-readonly-mode M3)."""
+    an allow entry of the reviewer (reviewer-readonly-mode M3), or copies / makes directories only in the reviewer's
+    own places (M9)."""
     while argv and ASSIGN_SH.match(argv[0]):  # `X=1 cmd ...`: the assignment itself writes nothing
         argv = argv[1:]
     if not argv:
@@ -528,6 +657,9 @@ def _segment_readonly(argv: list[str], cwds: list[str], roots: list[str], allow:
         return True
     name = os.path.basename(argv[0]).lower()
     args = argv[1:]
+    if own and name.removesuffix(".exe") in COPY_NAMES + MKDIR_NAMES:
+        targets = _copy_targets(name.removesuffix(".exe"), args)
+        return bool(targets) and all(_only_inside(t, own, roots, cwds) for t in targets)
     if name in ("git", "git.exe"):
         i = 0
         while i < len(args) and args[i].startswith("-") and args[i] not in ("--version", "--help"):
@@ -553,7 +685,7 @@ def _segment_readonly(argv: list[str], cwds: list[str], roots: list[str], allow:
     if name == "sed":
         return not any(a.startswith("-i") or a.startswith("--in-place") for a in args)
     if name == "xargs":
-        return len(args) > 0 and _segment_readonly(args, cwds, roots, allow)
+        return len(args) > 0 and _segment_readonly(args, cwds, roots, allow, own)
     return name in RO_READERS or name.removesuffix(".exe") in RO_READERS
 
 
@@ -589,11 +721,11 @@ def readonly_rule(tool: str, tool_input: dict, cwd: str, env: dict) -> tuple[str
     entries = readonly_setting(env)
     allow = [w for w in (tokens(e) for e in entries) if w]
     reason = readonly_reason(env.get("HARNESS_TEMP"), entries)
+    own = [x for x in (env.get("HARNESS_REPO"), env.get("HARNESS_TEMP")) if x]
     if tool in EDIT_TOOLS:
         path = tool_input.get("file_path") or tool_input.get("notebook_path")
         if not isinstance(path, str) or not path.strip():
             return None
-        own = [x for x in (env.get("HARNESS_REPO"), env.get("HARNESS_TEMP")) if x]
         return None if _in_roots(path, own, cwd) else ("deny", reason)
     command = tool_input.get("command")
     if not isinstance(command, str) or not command.strip():
@@ -609,7 +741,8 @@ def readonly_rule(tool: str, tool_input: dict, cwd: str, env: dict) -> tuple[str
             return variables.get(key.lower() if fold else key, m.group(0))
         return VAR_USE.sub(sub, arg)
 
-    parts = SEPARATOR.split(text)
+    subst = SUBST_PS if fold else SUBST_SH  # a substitution runs a command of its own (M10)
+    parts = split_line(text, tool)
     cwds, unknown, stack = [cwd], False, []
     pipelines: list[list[tuple[str, list[str] | None, bool, list[str]]]] = [[]]
     for k in range(0, len(parts), 2):
@@ -656,10 +789,10 @@ def readonly_rule(tool: str, tool_input: dict, cwd: str, env: dict) -> tuple[str
     for pipeline in pipelines:
         if not any(touched for _, _, touched, _ in pipeline):
             continue
-        if any(WRITES_OUTPUT.search(raw) for raw, _, _, _ in pipeline):
+        if any(WRITES_OUTPUT.search(_unquoted(raw)) or subst.search(raw) for raw, _, _, _ in pipeline):
             return "deny", reason
         for _, argv, _, where in pipeline:
-            if argv is None or (argv and not _segment_readonly(argv, where, roots, allow)):
+            if argv is None or (argv and not _segment_readonly(argv, where, roots, allow, own)):
                 return "deny", reason
     return None
 

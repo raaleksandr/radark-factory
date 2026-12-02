@@ -839,7 +839,13 @@ following `&&` segments reach only if it succeeded) is the directory of the segm
 clone -q <repository> app-clone && cd app-clone && python -m pytest -q` therefore passes, and a `cd` back into the
 repository makes the rest of the line read-only again. A plain assignment of a literal (`$r = "<path>"`,
 `$env:X = '...'`, `r=<path>`) is read-only and later `$r` / `${r}` are read as its value; an unresolved variable or
-`$(...)` on a line that names a reviewed repository counts as touching it. `git branch` reads only without a name or
+`$(...)` on a line that names a reviewed repository counts as touching it, and a command substitution (`$(...)`, a
+backtick or `<(...)` in Bash, `$(...)` / `@(...)` in PowerShell) in a command that touches it is denied. A `|`, `;`,
+`&` or `>` inside quotes is text, not a separator or a redirect (`git show <commits> -- ':/*.test.ts' | grep -E
+"^-|^=="` passes). Copying out of a reviewed repository is reading it: `cp`, `Copy-Item` and `mkdir` pass when every
+path they write (the last argument, `-t` / `--target-directory`, `-Destination`, each `mkdir` argument) lies in the
+reviewer's folder or the session temp directory, from the directory they run in and through symlinks; `cp -l` / `-s`
+(links back to the source) and a target that is not known stay denied. `git branch` reads only without a name or
 in list mode (`-l/--list`, `-v`, `--contains`, `--merged`, `--points-at`, `--show-current`, ...). As a backstop the
 dispatcher compares the reviewed repositories' branch heads and `git status --porcelain` before and after each reviewer
 session: a difference is a `readonly_violation`; the verdict does not count (the request is returned to the reviewer)
