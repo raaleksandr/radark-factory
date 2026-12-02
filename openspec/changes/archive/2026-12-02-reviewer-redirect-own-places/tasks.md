@@ -47,7 +47,7 @@
 - [x] 4.1 Full suite `radark-test-slot python -m pytest radark/tests`, all green; failing or flaky tests per
       `$HO_HUB/AGENTS.md` §10, reported in the result
 - [x] 4.2 `openspec validate reviewer-redirect-own-places`
-- [ ] 4.3 Commit locally (no push, tag, release or reinstall); `ho done HO-20261202-3so7 -m "<summary, assumptions W6
+- [x] 4.3 Commit locally (no push, tag, release or reinstall); `ho done HO-20261202-3so7 -m "<summary, assumptions W6
       and the Non-Goals>"`, then `ho sync`
 
 ## Notes (propose)
@@ -74,3 +74,7 @@
 - Full suite (4.1): 1556 passed, 1 failed: `test_sleep.py::test_sleep_reported_once` (expected stamp 23:02, line
   printed 23:01: the expected `hm.stamp()` is taken after a minute boundary under load); it passes 3/3 alone. A flake
   unrelated to this change, reported per `$HO_HUB/AGENTS.md` §10, not retried or skipped.
+
+## Notes (archive)
+
+- 4.3 checked at archive: the change was committed in 24dc3fd and the author closed HO-20261202-3so7.
