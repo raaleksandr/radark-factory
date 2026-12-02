@@ -1,6 +1,7 @@
 import json
 import queue
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -99,6 +100,34 @@ def machine_home(tmp_path_factory, monkeypatch):
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     return Env(tmp_path, monkeypatch)
+
+
+class ConsoleClock:
+    """The clock readings the dispatcher's console stamps use (stable-sleep-line-stamp D1).
+
+    `now` is the clock source (`time.time`; a test may replace it), `readings` the timestamps taken by `stamp()`
+    calls without an argument, in order, and `stamp(ts)` the original formatter for building expectations."""
+
+    def __init__(self, monkeypatch):
+        self.now = time.time
+        self.readings: list[float] = []
+        self.stamp = main_mod.stamp
+        monkeypatch.setattr(main_mod, "stamp", self._stamp)
+
+    def _stamp(self, ts=None):
+        if ts is None:
+            ts = self.now()
+            self.readings.append(ts)
+        return self.stamp(ts)
+
+    def stamps(self) -> set[str]:
+        """Every stamp the code printed from its own reading of the clock."""
+        return {self.stamp(t) for t in self.readings}
+
+
+@pytest.fixture
+def console_clock(monkeypatch):
+    return ConsoleClock(monkeypatch)
 
 
 def item(hid, title="Task", sender="product", my_state="pending", expects="done", last="2026-10-16T10:00:00.000Z"):

@@ -124,8 +124,9 @@ def test_command_with_a_running_run_writes_the_request(env, capsys):
     out = capsys.readouterr().out
     data = json.loads((run_dir(env) / "WRAP_UP").read_text())
     assert data["within_minutes"] == 30
-    assert abs(hm.read_wrap_up(run_dir(env) / "WRAP_UP")["requested"] - t0) < 5
-    assert out.startswith(f"Wrap-up requested at {hm.hhmm(t0)}: running sessions finish their current tool call, "
+    requested = hm.read_wrap_up(run_dir(env) / "WRAP_UP")["requested"]  # the command's own clock reading
+    assert abs(requested - t0) < 5
+    assert out.startswith(f"Wrap-up requested at {hm.hhmm(requested)}: running sessions finish their current tool call, "
                           "save their work and stop; no new step starts.")
     assert "Sessions not reached within 30 min are stopped and wrapped up." in out
 

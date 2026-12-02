@@ -1,4 +1,5 @@
 """Sleep of the computer, interrupted sessions and their recovery (change sleep-aware-dispatcher)."""
+import datetime as dt
 import json
 import os
 import subprocess
@@ -75,17 +76,35 @@ def review_item(env):
 
 # ---- the sleep line and the `suspend` event (task 1.3)
 
-def test_sleep_reported_once(env):
+def sleep_line(env, clock):
+    """Runs a loop that reports one night's sleep; returns the sleep line and the sleep (stable-sleep-line-stamp)."""
     lines = []
     s = a_sleep()
     d = disp(env, lines, Watch(s))
     assert d.loop(once=True) == 0
     d.loop(once=True)
-    want = f"! computer slept {hm.stamp(s.start)}{hm.sym('–')}{hm.stamp(s.end)} (9 h 57 min) - not counted"
-    assert [x for x in lines if "computer slept" in x] == [f"{hm.stamp()}  {want}"]
+    (line,) = [x for x in lines if "computer slept" in x]
+    want = f"! computer slept {clock.stamp(s.start)}{hm.sym('–')}{clock.stamp(s.end)} (9 h 57 min) - not counted"
+    # the stamp is one the code took from its own reading of the clock, not a second reading here (D1)
+    assert clock.readings and line[:-len(want) - 2] in clock.stamps() and line == f"{line[:-len(want) - 2]}  {want}"
+    return line, s
+
+
+def test_sleep_reported_once(env, console_clock):
+    _, s = sleep_line(env, console_clock)
     events = log_events(env, "suspend")
     assert len(events) == 1 and events[0]["seconds"] == NIGHT and events[0]["during"] is None
     assert (events[0]["start"], events[0]["end"]) == (s.start, s.end)
+
+
+def test_sleep_line_stamp_survives_a_minute_boundary(env, console_clock):
+    """Every reading of the console clock falls into a new minute (D2): a stamp read again after the loop, as the
+    test once did, never matches the line; the code's own reading does."""
+    ticks = iter(range(10_000))
+    start = dt.datetime.now().replace(hour=12, minute=0, second=59, microsecond=900_000).timestamp()
+    console_clock.now = lambda: start + 60 * next(ticks)
+    line, _ = sleep_line(env, console_clock)
+    assert not line.startswith(console_clock._stamp() + "  ")
 
 
 def test_sleep_during_a_session_names_it(env):
