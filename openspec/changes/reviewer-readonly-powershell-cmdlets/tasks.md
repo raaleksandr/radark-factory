@@ -57,10 +57,10 @@
 
 ## 4. Verify and report
 
-- [ ] 4.1 Full suite `radark-test-slot python -m pytest radark/tests`, all green; failing or flaky tests per
+- [x] 4.1 Full suite `radark-test-slot python -m pytest radark/tests`, all green; failing or flaky tests per
       `$HO_HUB/AGENTS.md` §10, reported in the result (not retried away, not skipped)
-- [ ] 4.2 `openspec validate reviewer-readonly-powershell-cmdlets`
-- [ ] 4.3 Commit locally (no push, tag, release or reinstall); `ho done HO-20261202-7siw -m "<summary, the tightened
+- [x] 4.2 `openspec validate reviewer-readonly-powershell-cmdlets`
+- [x] 4.3 Commit locally (no push, tag, release or reinstall); `ho done HO-20261202-7siw -m "<summary, the tightened
       script-block case and assumptions P1, P6, P7>"`, then `ho sync`
 
 ## Notes (propose)
@@ -86,3 +86,6 @@
   statement denies.
 - The words of a script block count for "touched" (a relative path into a reviewed repository inside a block).
 - Script blocks nest at most 16 deep; deeper denies.
+- Full suite (4.1): 1683 passed, 1 failed — `test_parallel.py::test_idle_ask_next_to_a_long_apply` (prompt lacked the
+  "Work in progress right now" line); it passes alone and with its whole file (50 passed): flaky, unrelated to the
+  guard, reported per AGENTS.md §10, not retried away or skipped.
