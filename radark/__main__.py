@@ -1005,6 +1005,10 @@ class Dispatcher:
             if self.phase_complete(cand, rec, r, since or r.started):
                 r.outcome = "finished"
                 r.unescalated_denials = len(r.denials)
+            elif kind != "decision" and self.ended_by_decision_request(cand, r, since or r.started):
+                r.outcome = "finished"  # the sender gets its turn, the worker is held (RB-049 D1, D2)
+                r.unescalated_denials = len(r.denials)
+                r.unescalated_by = "decision_request"
         if r.run_id in self._wrap_asked:  # a session that ended before the next tick saw the delivery
             self.owner_delivered(self._wrap_asked[r.run_id], r.markers)
         owner = (work and not wrap_up and self._wrap_req is not None and r.interrupt_cause not in (END_TIME, WRAP_UP)
@@ -1791,16 +1795,33 @@ class Dispatcher:
                 return True
         return False
 
+    def ended_by_decision_request(self, cand: sel.Candidate, r: SessionResult, since: str) -> bool:
+        """A propose / apply / act session left a decision request of its team on its handover after `since` and
+        did not end with a `BLOCKED: owner` line for something other than a denial (RB-049 D1, A1, A2)."""
+        if cand.phase not in ("propose", "apply", "act"):
+            return False
+        said = prompts.parse_blocked(r.result_text) or prompts.parse_blocked(r.assistant_text)
+        if said and not said.lower().startswith("denied:"):  # the owner's question wins (D4)
+            return False
+        try:
+            show = self.hub.show(cand.handover)
+        except HoError as exc:
+            self.problem(f"ho show {cand.handover} failed: {exc}")
+            return False
+        return any(e.get("at", "") > since and e.get("team") == cand.team and sel.is_decision_request(e)
+                   for e in show.get("events", []))
+
     def denial_not_escalated(self, cand: sel.Candidate, rec: dict, r: SessionResult) -> None:
-        """Log and print a denial in a completed phase; keep it for the item's next review and the goal report
-        (escalate-denial D3–D5)."""
+        """Log and print a denial in a completed phase or in a session that ended with a decision request; keep it
+        for the item's next review and the goal report (escalate-denial D3–D5, RB-049 D3)."""
         denials = [denial_entry(d, cand.phase, r.session_id) for d in r.denials]
         self.log.write("denial_not_escalated", team=cand.team, handover=cand.handover, phase=cand.phase,
-                       session=r.session_id, denials=denials)
+                       session=r.session_id, denials=denials, ended_by=r.unescalated_by)
         tools = ", ".join(dict.fromkeys(str(d["tool"]) for d in denials))
         noun = "denial" if len(denials) == 1 else "denials"
-        self.problem(f"{cand.team} {cand.handover}: phase completed despite the permission {noun} ({tools}); "
-                     "not escalated")
+        what = ("session ended with a decision request" if r.unescalated_by == "decision_request"
+                else "phase completed")
+        self.problem(f"{cand.team} {cand.handover}: {what} despite the permission {noun} ({tools}); not escalated")
         if cand.phase in ("propose", "apply", "act"):  # a review or archive has no later reviewer
             rec.setdefault("unescalated_denials", []).extend(denials)
         if self.goal:

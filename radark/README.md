@@ -503,7 +503,8 @@ end line names the cause: `→ interrupted, computer slept (2 min)`, `owner` or 
 they happen: a session ended with an error and why (time limit, exit code, no result, hooks not loaded, Ctrl+C), a
 session without progress (count against `no_progress_limit`), a question sent to product triage and its verdict, a
 permission denial (and, when the session still completed its phase, `phase completed despite the permission denial
-(PowerShell); not escalated`), a failed `ho` command, a goal check or idle ask without a valid verdict, escalations, stalls,
+(PowerShell); not escalated`, or, when it ended with a decision request, `session ended with a decision request
+despite the permission denial (PowerShell); not escalated`), a failed `ho` command, a goal check or idle ask without a valid verdict, escalations, stalls,
 usage waits (an escalation names its reason, e.g. `! ESCALATED HO-… (backend): blocked on the owner: go-ahead for a
 paid benchmark`; a session without progress whose commits changed only the change's own files ends with `(commits
 changed only the change's own files)`), a sleep of the computer (`01:17–11:14`: when it went to sleep and woke, with the date when not today) and
@@ -1010,7 +1011,12 @@ then `product review`; with two reviewers `app apply (finished; qa, security rev
   to wait for the owner is a permission denial is not escalated when it ended normally (exit 0, a result, hooks
   loaded, no time limit) and completed its phase during the session: propose, its change exists; apply or act, the
   worker marked `done` or `declined`; review, the handover was closed or returned to the worker; archive, the change
-  directory is gone. Its outcome is `finished`, decided before the session's end is reported, so the console end
+  directory is gone. The same holds for a propose, apply or act session that did not complete its phase but left a
+  decision request (`Decision needed: …`) of its team on the handover during the session, unless it ends with a
+  `BLOCKED: owner — …` line whose reason is not a denial (money, publishing, a decision only the owner takes: that
+  one is still escalated); a `BLOCKED: owner — denied: …` line does not prevent it. No denial retry starts for it; the
+  sender gets its decision session and the worker is held, as for any decision request; the sender's decision
+  session does not drop the kept denials. Its outcome is `finished`, decided before the session's end is reported, so the console end
   line (and `console.log` and the goal report's steps), its `session_end` and its session entry in the item's record
   all say `finished`; the end line names the denials, `→ finished (2 h 15 min; 1 permission denial, not escalated)`,
   and `session_end` and the session entry carry `unescalated_denials` with their count (`denials` stays the count of
@@ -1245,7 +1251,7 @@ duration_s), `suspend` (start, end in Unix s, seconds, during: team,
 handover, phase of the running session or null), `interrupted` (team, handover, phase, session, cause
 `dispatcher_stopped`, resumed), `stale_index_lock` (path), `auto_answer`, `question`, `nudge`, `escalation`, `denial`,
 `denial_not_escalated` (team, handover, phase, session, denials: tool, input shortened to 200 characters, phase,
-session, at), `denial_retry` (team, handover, phase, session, denials as for `denial_not_escalated` plus each
+session, at; `ended_by`: `phase_complete` or `decision_request`), `denial_retry` (team, handover, phase, session, denials as for `denial_not_escalated` plus each
 hook `reason`), `triage` (verdict, consult_session), `team_decision_sent` (team, handover, triage_team, notice),
 `team_decision_send_failed` (team, handover, triage_team, error), `limit_check_start` (team, check_team, handover, session, elapsed_s,
 checks_used), `limit_check` (team, check_team, handover, session, check_session, outcome, verdict

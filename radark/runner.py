@@ -73,6 +73,7 @@ class SessionResult:
     running_tool: tuple | None = None
     limit_reason: str | None = None  # the product team's reason when its limit check judged the session hung
     unescalated_denials: int = 0  # denials of a completed phase, not escalated (finished-outcome-after-denial D1)
+    unescalated_by: str = "phase_complete"  # or "decision_request": why they were not escalated (RB-049 D1, D3)
     extensions_used: int = 0  # limit-check extensions granted before the last deadline (wrap-up W3)
     isolated: bool = True  # False: no job object / process group, only the process tree is ended (parallel D5)
     owner_hard: bool = False  # stopped by a wrap-up on demand before the text reached it: resume it (owner D5)
