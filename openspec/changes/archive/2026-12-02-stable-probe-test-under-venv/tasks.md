@@ -28,7 +28,7 @@ Handover: HO-20261202-ziyb. Archiving and spec sync are a separate phase after t
 - [x] 4.2 Full suite: `radark-test-slot python -m pytest radark/tests` passes; failures or flakes follow hub AGENTS.md §10.
 - [x] 4.3 Remove the temporary venv; the diff holds no private paths, names or hub excerpts.
 - [x] 4.4 Commit locally (no push, tag, release or reinstall), citing HO-20261202-ziyb.
-- [ ] 4.5 `ho done HO-20261202-ziyb -m "<summary: cause, fix, run counts, production check result>"`.
+- [x] 4.5 `ho done HO-20261202-ziyb -m "<summary: cause, fix, run counts, production check result>"`.
 
 ## Notes (apply)
 
