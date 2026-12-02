@@ -122,7 +122,7 @@ R2); if apply finds one is (for example `ho return` refused on a done part, desi
       only reported)
 - [x] 9.2 Check the diff for private data (paths, names, hub excerpts); commit locally (no push, tag, release or
       reinstall)
-- [ ] 9.3 `ho done HO-20261202-c4gq -m "<summary: change name, what was built, test result, ho return check, no ho
+- [x] 9.3 `ho done HO-20261202-c4gq -m "<summary: change name, what was built, test result, ho return check, no ho
       change needed or the handover sent>"`, `ho sync`
 
 ## 10. Product review fix (returned 2026-12-02)
