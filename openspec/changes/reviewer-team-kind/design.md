@@ -232,3 +232,29 @@ Decisions taken during apply, within the design:
   are not output redirection.
 - **`check` command** added (it did not exist): configuration only, exit 2 on a problem.
 - **Fake `ho`**: `new` now records `recipients` (`{to: pending}`) like the real `ho`; `return` was added.
+
+### Product review fix (2026-12-02, HO-20261202-c4gq returned)
+
+The `readonly` rule denied the documented allowed way in real reviewer sessions. Changed in `guard.readonly_rule`:
+
+- **Effective cwd per segment.** A line is split at `;`, `&&`, `||`, `|`, `&` and newlines and read in order. A `cd` /
+  `chdir` / `pushd` / `Set-Location` / `sl` / `Push-Location` sets the directory of the following segments when the
+  target is an existing directory and the separator after it is not `|`, `||` or `&`; otherwise (a directory that
+  does not exist yet, as after `git clone ... app-clone && cd app-clone`, a pipeline, `||`) both the old and the new
+  directory count, because the shell may run the rest in either. `cd -`, a bare `cd` or a variable target makes the
+  directory unknown: the rest counts as touching the repository when the line names it. `popd` / `Pop-Location`
+  restore the pushed directory. Touched-ness is per pipeline (segments joined by `|` share data), not per line, so a
+  test run after a `cd` out of the repository is no longer judged by the inherited cwd; a `cd` back into the
+  repository makes the following segments touched again.
+- **Assignments.** `$name = <literal>`, `$env:NAME = <literal>` (PowerShell, case-insensitive) and `NAME=<literal>`
+  (Bash) are read-only; later `$name` / `${name}` / `$env:NAME` are replaced by the literal before judging. A
+  remaining variable, `$(` or backtick in a segment of a line that names a reviewed repository counts as touching it
+  (an unresolved target never hides a write).
+- **`git branch`** is read-only only without a name, or in list mode (`-l/--list`, `-v/-vv/--verbose`,
+  `--contains`, `--no-contains`, `--merged`, `--no-merged`, `--points-at`, `--show-current`); `-a`/`-r` with a name,
+  `--track`, `-f` and the old write flags are denied.
+- **Deny reason** prints the temp path once without nested backticks and says the clone and the check may be separate
+  commands.
+- The sandbox script warns when the sandbox lies inside the system temporary directory (the `temp` rule would deny
+  every command there); the radark README says so under **Tests and sandbox**.
+

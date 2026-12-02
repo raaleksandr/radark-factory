@@ -125,6 +125,22 @@ R2); if apply finds one is (for example `ho return` refused on a done part, desi
 - [ ] 9.3 `ho done HO-20261202-c4gq -m "<summary: change name, what was built, test result, ho return check, no ho
       change needed or the handover sent>"`, `ho sync`
 
+## 10. Product review fix (returned 2026-12-02)
+
+- [x] 10.1 `guard.readonly_rule`: effective cwd from a leading `cd`/`pushd`/`Set-Location`/`sl`/`Push-Location` for
+      the following segments (existing directory or `&&`-chained; else both directories count); touched-ness per
+      pipeline
+- [x] 10.2 Clone-and-test in one line: `cd <temp>/qa && git clone -q <app> app-clone && cd app-clone && python -m
+      pytest -q` passes; the clone destination is resolved against the effective cwd
+- [x] 10.3 PowerShell `$r = "<literal>"`, `$env:X = '...'` and Bash `r=<literal>` are read-only and expanded in later
+      segments; an unresolved variable on a line naming the repository counts as touching it
+- [x] 10.4 `git branch <name>` denied; read-only only without a name or with list flags
+- [x] 10.5 Deny reason without nested backticks; names separate clone and check commands
+- [x] 10.6 Tests in `test_guard.py` for 10.1-10.5 (the product's command lines with neutral paths) and a write after a
+      `cd` back into the reviewed repository on the same line
+- [x] 10.7 Sandbox warning and README note: the sandbox must not lie inside `$TEMP`
+- [x] 10.8 Full suite via `radark-test-slot` (1357 passed); commit locally; `ho done`
+
 ## Apply notes
 
 - Tests of 1.3, 3.4, 4.1, 6.2 and 7.x are in one file, `radark/tests/test_reviewer.py`; the guard tests of 5.3 are in

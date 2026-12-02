@@ -788,7 +788,15 @@ as before. The cycle uses only existing `ho` commands:
 `NotebookEdit`, `Bash`, `PowerShell`) denies a file write outside the reviewer's folder and the session temp directory,
 and a shell command that runs in or names a reviewed repository unless every part of it only reads (`git
 log/show/diff/status/blame/…`, `git clone <repository> <folder outside it>`, file readers, no output redirection);
-the deny reason names the allowed way (clone into the session temp directory to run a check). As a backstop the
+the deny reason names the allowed way (clone into the session temp directory to run a check). The rule reads a line
+segment by segment, as the shell runs it: Claude Code keeps the shell's directory between calls, so a leading `cd` /
+`pushd` / `Set-Location` / `sl` / `Push-Location` to an existing directory outside the reviewed repositories (or one the
+following `&&` segments reach only if it succeeded) is the directory of the segments after it; `cd <temp>/qa && git
+clone -q <repository> app-clone && cd app-clone && python -m pytest -q` therefore passes, and a `cd` back into the
+repository makes the rest of the line read-only again. A plain assignment of a literal (`$r = "<path>"`,
+`$env:X = '...'`, `r=<path>`) is read-only and later `$r` / `${r}` are read as its value; an unresolved variable or
+`$(...)` on a line that names a reviewed repository counts as touching it. `git branch` reads only without a name or
+in list mode (`-l/--list`, `-v`, `--contains`, `--merged`, `--points-at`, `--show-current`, ...). As a backstop the
 dispatcher compares the reviewed repositories' branch heads and `git status --porcelain` before and after each reviewer
 session: a difference is a `readonly_violation`; the verdict does not count (the request is returned to the reviewer)
 and the request is escalated to the owner. The dispatcher never repairs the repository. With parallel sessions, a
@@ -1203,9 +1211,12 @@ auto-close the escalation handover (checked with ho on 2026-10-19).
 
 ```
 python -m pytest radark/tests -q                                   # fake ho / claude; the fake claude runs the real hooks
-python radark/sandbox/make_sandbox.py <scratch-dir> [--force]      # throw-away hub + app / product repos
+python radark/sandbox/make_sandbox.py <scratch-dir> [--force] [--reviewer]  # throw-away hub + team repos
 python -m radark --config <scratch-dir>/radark.toml once
 ```
+
+Put the sandbox outside the system temporary directory (`$TEMP`): the guard's `temp` rule denies a session's
+commands that name a path there, so a sandbox inside it would have every command denied. `make_sandbox.py` warns.
 
 ## Verification results (2026-10-17, Claude Code 2.1.302, Python 3.12.10, Windows 11)
 

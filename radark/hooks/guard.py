@@ -12,7 +12,8 @@ names the allowed way:
 
 A reviewer session (reviewer-team-kind R9: `HARNESS_READONLY` names the reviewed repositories) also gets the
 `readonly` rule: a file write outside its own folder and the session temp directory is denied, and so is a shell
-command in or naming a reviewed repository unless every part of it is a read-only command. This rule only denies.
+command in or naming a reviewed repository unless every part of it is a read-only command; a leading `cd` sets the
+directory of the segments after it and a literal assignment names its value in later `$var`. This rule only denies.
 
 Anything else prints nothing, so the permission mode decides exactly as before. An allow is given only for a single
 simple command (no `;`, `&&`, `||`, `|`, `&`, newline, backtick, `$(`, redirection), so it covers exactly the
@@ -383,10 +384,10 @@ def session_tree(table: dict[int, dict], root: int | None = None) -> set[int]:
 # ---- read-only reviewed repositories (reviewer-team-kind R9)
 
 def readonly_reason(temp_dir: str | None) -> str:
-    where = f"`{temp_dir}`" if temp_dir else "the session temp directory"
+    where = temp_dir or "<session temp directory>"
     return ("The reviewed repository is read-only: use git log/show/diff/blame/status and file reads; to run a check, "
-            f"`git clone <repository> {where}/<name>` and run it there. A reviewer writes only in its own folder or "
-            f"{where}.")
+            f"`git clone <repository> {where}/<name>` (or run the clone and the check as separate commands), then "
+            f"`cd {where}/<name>` and run it there. A reviewer writes only in its own folder or `{where}`.")
 
 
 EDIT_TOOLS = ("Write", "Edit", "NotebookEdit")
@@ -404,6 +405,20 @@ RO_READERS = {"cat", "head", "tail", "ls", "dir", "wc", "grep", "rg", "find", "s
               "where-object", "where", "sort-object", "sort", "format-table", "ft", "format-list", "fl", "out-string",
               "get-filehash", "compare-object", "split-path", "join-path", "get-itemproperty"}
 QUIET = re.compile(r"\d?>&\d|\d?>\s*(?:/dev/null|nul|\$null)(?=\s|$|;|\||&)", re.IGNORECASE)
+# `git branch` lists only with no name, or with a flag that puts it in list mode (a name is then a pattern)
+BRANCH_WRITE = ("-d", "-D", "-m", "-M", "-c", "-C", "-f", "--force", "--delete", "--move", "--copy",
+                "--set-upstream-to", "-u", "--unset-upstream", "--edit-description", "-t", "--track", "--no-track")
+BRANCH_LIST = ("-l", "--list", "-v", "-vv", "--verbose", "--contains", "--no-contains", "--merged", "--no-merged",
+               "--points-at", "--show-current")
+BRANCH_VALUE = ("--format", "--sort", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at")
+SEPARATOR = re.compile(r"(&&|\|\||;|\||&|\n|\r)")
+CD_NAMES = ("cd", "chdir", "pushd", "set-location", "sl", "push-location")
+POP_NAMES = ("popd", "pop-location")
+ASSIGN_PS = re.compile(r"""^\$((?:env:)?[A-Za-z_]\w*)\s*=\s*("[^"$`]*"|'[^']*'|[^\s"'$`;|&()<>]+)$""", re.IGNORECASE)
+ASSIGN_SH = re.compile(r"""^([A-Za-z_]\w*)=("[^"$`]*"|'[^']*'|[^\s"'$`;|&()<>]*)$""")
+VAR_USE = re.compile(r"\$\{((?:env:)?[A-Za-z_]\w*)\}|\$((?:env:)?[A-Za-z_]\w*)", re.IGNORECASE)
+UNRESOLVED = re.compile(r"\$\{?(?:env:)?[A-Za-z_]|\$\(|`", re.IGNORECASE)
+WRITES_OUTPUT = re.compile(r">|\bout-file\b|\bset-content\b|\badd-content\b|\btee\b|\btee-object\b", re.IGNORECASE)
 
 
 def readonly_roots(env: dict) -> list[str]:
@@ -425,8 +440,34 @@ def _names_root(text: str, roots: list[str]) -> bool:
                for r in roots for form in _forms(r))
 
 
-def _segment_readonly(argv: list[str], cwd: str, roots: list[str]) -> bool:
+def _native(path: str) -> str:
+    """A Git Bash path (`/c/x`) as Windows writes it (`C:/x`), and `~` expanded; other paths unchanged."""
+    m = re.match(r"^/([A-Za-z])(/.*)?$", path) if os.name == "nt" else None
+    return f"{m.group(1).upper()}:{m.group(2) or '/'}" if m else os.path.expanduser(path)
+
+
+def _branch_readonly(rest: list[str]) -> bool:
+    if any(a in BRANCH_WRITE or a.startswith(("--set-upstream-to=", "--track=")) for a in rest):
+        return False
+    if any(a in BRANCH_LIST or a.startswith(tuple(f"{x}=" for x in BRANCH_LIST)) for a in rest):
+        return True
+    names, i = [], 0
+    while i < len(rest):
+        a = rest[i]
+        if a in BRANCH_VALUE:
+            i += 1  # the option's value
+        elif not a.startswith("-"):
+            names.append(a)
+        i += 1
+    return not names  # `git branch <name>` creates a branch
+
+
+def _segment_readonly(argv: list[str], cwds: list[str], roots: list[str]) -> bool:
     """One command of a shell line only reads (the read-only allowlist of design R9)."""
+    while argv and ASSIGN_SH.match(argv[0]):  # `X=1 cmd ...`: the assignment itself writes nothing
+        argv = argv[1:]
+    if not argv:
+        return True
     name = os.path.basename(argv[0]).lower()
     args = argv[1:]
     if name in ("git", "git.exe"):
@@ -439,15 +480,14 @@ def _segment_readonly(argv: list[str], cwd: str, roots: list[str]) -> bool:
         if sub not in RO_GIT:
             return False
         if sub == "branch":
-            return not any(a in ("-d", "-D", "-m", "-M", "-c", "-C", "-f", "--force", "--delete", "--move", "--copy",
-                                 "--set-upstream-to", "-u", "--unset-upstream", "--edit-description") for a in rest)
+            return _branch_readonly(rest)
         if sub == "tag":
             return not rest or any(a in ("-l", "--list", "-n") or a.startswith("-n") for a in rest)
         if sub == "config":
             return any(a in ("--get", "--get-all", "--list", "-l", "--get-regexp") for a in rest)
         if sub == "clone":
             plain = [a for a in rest if not a.startswith("-")]
-            return len(plain) >= 2 and not _in_roots(plain[-1], roots, cwd)
+            return len(plain) >= 2 and not any(_in_roots(_native(plain[-1]), roots, c) for c in cwds)
         return True
     if name == "find":
         return not any(a in ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls")
@@ -455,11 +495,36 @@ def _segment_readonly(argv: list[str], cwd: str, roots: list[str]) -> bool:
     if name == "sed":
         return not any(a.startswith("-i") or a.startswith("--in-place") for a in args)
     if name == "xargs":
-        return len(args) > 0 and _segment_readonly(args, cwd, roots)
+        return len(args) > 0 and _segment_readonly(args, cwds, roots)
     return name in RO_READERS or name.removesuffix(".exe") in RO_READERS
 
 
+def _cd_target(argv: list[str]) -> tuple[bool, str | None]:
+    """(is a change of directory, its target or None when unknown: no argument, `-`, a variable)."""
+    name = os.path.basename(argv[0]).lower() if argv else ""
+    if name not in CD_NAMES:
+        return False, None
+    args, i, target = argv[1:], 0, None
+    while i < len(args):
+        a, low = args[i], args[i].lower()
+        if low in ("-path", "-literalpath", "-lp", "-psp", "-pspath") and i + 1 < len(args):
+            target = args[i + 1]
+            break
+        if not a.startswith("-") or a == "-":
+            target = a
+            break
+        i += 1
+    if not target or target == "-" or UNRESOLVED.search(target):
+        return True, None
+    return True, _native(target)
+
+
 def readonly_rule(tool: str, tool_input: dict, cwd: str, env: dict) -> tuple[str, str] | None:
+    """Deny a write into a reviewed repository. A shell line is read segment by segment: a leading `cd` / `pushd` /
+    `Set-Location` sets the directory of the segments after it (only to a directory that exists, or when they run
+    only after it succeeded: otherwise both directories count), a plain assignment of a literal (`$r = "..."`,
+    `r=...`) is read-only and names its value in later `$r`; a pipeline that works in or names a reviewed repository
+    must consist of read-only commands without output redirection."""
     roots = readonly_roots(env)
     if not roots:
         return None
@@ -474,20 +539,68 @@ def readonly_rule(tool: str, tool_input: dict, cwd: str, env: dict) -> tuple[str
     if not isinstance(command, str) or not command.strip():
         return None
     text = QUIET.sub(" ", strip_text(command))  # `2>&1`, `>/dev/null` write nothing
-    argvs = [tokens(seg.strip()) for seg in SEGMENT_SPLIT.split(text)]
-    touched = _in_roots(cwd, roots, cwd) or _names_root(text, roots) or any(
-        _in_roots(a, roots, cwd) for argv in argvs if argv for a in argv
-        if a and not a.startswith("-") and ("/" in a or "\\" in a or a.startswith(".")))
-    if not touched:
-        return None
-    if re.search(r">|\bout-file\b|\bset-content\b|\badd-content\b|\btee\b|\btee-object\b",
-                 text, re.IGNORECASE):
-        return "deny", reason
-    for argv in argvs:
-        if argv is None:
+    line_names = _names_root(text, roots)
+    fold = tool == "PowerShell"
+    variables: dict[str, str] = {}
+
+    def expand(arg: str) -> str:
+        def sub(m: re.Match) -> str:
+            key = m.group(1) or m.group(2)
+            return variables.get(key.lower() if fold else key, m.group(0))
+        return VAR_USE.sub(sub, arg)
+
+    parts = SEPARATOR.split(text)
+    cwds, unknown, stack = [cwd], False, []
+    pipelines: list[list[tuple[str, list[str] | None, bool, list[str]]]] = [[]]
+    for k in range(0, len(parts), 2):
+        raw = parts[k].strip()
+        sep = parts[k + 1] if k + 1 < len(parts) else ""
+        if raw:
+            assign = ASSIGN_PS.match(raw)
+            argv = tokens(raw)
+            if assign:
+                variables[assign.group(1).lower()] = tokens(assign.group(2))[0] if assign.group(2) else ""
+                argv = []
+            elif argv and ASSIGN_SH.match(raw) and len(argv) == 1:
+                name, _, value = argv[0].partition("=")
+                variables[name.lower() if fold else name] = (tokens(value) or [""])[0]
+                argv = []
+            elif argv is not None:
+                argv = [expand(a) for a in argv]
+            hidden = argv is None or (any(UNRESOLVED.search(a) for a in argv) and line_names)
+            touched = (hidden or (unknown and line_names) or _names_root(raw, roots)
+                       or any(_in_roots(c, roots, c) for c in cwds)
+                       or any(_in_roots(_native(a), roots, c) for a in argv for c in cwds
+                              if a and not a.startswith("-") and ("/" in a or "\\" in a or a.startswith(".")
+                                                                 or a.startswith("~"))))
+            pipelines[-1].append((raw, argv, touched, list(cwds)))
+            is_cd, target = _cd_target(argv or [])
+            name = os.path.basename(argv[0]).lower() if argv else ""
+            if is_cd:
+                if name in ("pushd", "push-location"):
+                    stack.append((list(cwds), unknown))
+                if target is None:
+                    unknown = True
+                else:
+                    new = [_resolve(target, c) for c in cwds]
+                    sure = sep not in ("|", "||", "&") and all(os.path.isdir(n) for n in new)
+                    cwds = list(dict.fromkeys(new if sure else cwds + new))
+            elif name in POP_NAMES:
+                if stack:
+                    back, was_unknown = stack.pop()
+                    cwds, unknown = list(dict.fromkeys(back + (cwds if sep in ("|", "&") else []))), was_unknown
+                else:
+                    unknown = True
+        if sep != "|":
+            pipelines.append([])
+    for pipeline in pipelines:
+        if not any(touched for _, _, touched, _ in pipeline):
+            continue
+        if any(WRITES_OUTPUT.search(raw) for raw, _, _, _ in pipeline):
             return "deny", reason
-        if argv and not _segment_readonly(argv, cwd, roots):
-            return "deny", reason
+        for _, argv, _, where in pipeline:
+            if argv is None or (argv and not _segment_readonly(argv, where, roots)):
+                return "deny", reason
     return None
 
 

@@ -370,3 +370,83 @@ def test_no_readonly_env_changes_nothing(review):
     assert guard.decide(data, env) is None
     assert guard.decide({"cwd": str(review["qa"]), **edit("NotebookEdit", review["app"] / "n.ipynb")}, env) is None
     assert guard.decide({"cwd": str(review["qa"]), **shell(f"git -C {review['app']} commit -m x")}, env) is None
+
+
+# ---- product review of the readonly rule: effective cwd, clone-and-test, assignments, `git branch <name>`
+
+def test_reviewer_cd_out_of_the_reviewed_repo_sets_the_cwd(review):
+    """Claude Code keeps the shell cwd: after a `cd <app>` the reviewer's next line starts inside the repository."""
+    clone = review["temp"] / "app-r2"
+    clone.mkdir()
+    assert ro(review, shell(f'cd "{clone}" && python -m pytest -q'), cwd=review["app"]) is None
+    assert ro(review, shell(f'Set-Location "{clone}"; python -m pytest -q', tool="PowerShell"),
+              cwd=review["app"]) is None
+    assert ro(review, shell(f'sl "{clone}"; python -m pytest -q', tool="PowerShell"), cwd=review["app"]) is None
+    assert ro(review, shell(f'pushd "{clone}" && python -m pytest -q && popd'), cwd=review["app"]) is None
+    # without a cd the inherited cwd still counts
+    assert ro(review, shell("python -m pytest -q"), cwd=review["app"])[0] == "deny"
+
+
+def test_reviewer_cd_that_may_not_happen_keeps_the_old_cwd(review):
+    missing = review["temp"] / "not-there"
+    # `;` after a cd into a missing directory: the next command may run in the repository
+    assert ro(review, shell(f'cd "{missing}"; rm -rf src'), cwd=review["app"])[0] == "deny"
+    # in a pipeline or after `||` the cd may not apply to what follows
+    assert ro(review, shell(f'cd "{review["temp"]}" | cat; rm -rf src'), cwd=review["app"])[0] == "deny"
+    assert ro(review, shell(f'cd "{review["temp"]}" || rm -rf src'), cwd=review["app"])[0] == "deny"
+    # `cd -` or a variable: unknown directory, the line names the repository
+    assert ro(review, shell(f'cd {review["app"]} && cd - && rm -rf src'))[0] == "deny"
+    assert ro(review, shell(f'Set-Location {review["app"]} | Out-Null; Remove-Item x', tool="PowerShell"))[0] == "deny"
+
+
+def test_reviewer_clone_and_test_in_one_line(review):
+    qa_temp, app = review["temp"], review["app"]
+    line = f'cd "{qa_temp}" && git clone -q "{app}" app-clone && cd app-clone && python -m pytest -q'
+    assert ro(review, shell(line)) is None
+    assert ro(review, shell(line), cwd=app) is None
+    # the clone's destination relative to a cwd inside the repository is inside it
+    assert ro(review, shell(f'git clone -q "{app}" app-clone && cd app-clone && python -m pytest -q'),
+              cwd=app)[0] == "deny"
+
+
+def test_reviewer_write_after_cd_back_into_the_repo_is_denied(review):
+    qa_temp, app = review["temp"], review["app"]
+    assert ro(review, shell(f'cd "{qa_temp}" && python -m pytest -q && cd "{app}" && git commit -am x'))[0] == "deny"
+    assert ro(review, shell(f'cd "{qa_temp}"; cd ../../../repos/app; touch x'))[0] == "deny"
+    assert ro(review, shell(f'cd "{qa_temp}"; rm "{app}/src/cache.py"'))[0] == "deny"
+    assert ro(review, shell(f'Set-Location "{qa_temp}"; Set-Location "{app}"; Remove-Item src/cache.py',
+                            tool="PowerShell"))[0] == "deny"
+
+
+def test_reviewer_powershell_assignment_is_read_only(review):
+    app = review["app"]
+    line = f'$r = "{app}"; git -C $r --no-pager log --oneline -5; git -C $r --no-pager diff HEAD~1'
+    assert ro(review, shell(line, tool="PowerShell")) is None
+    assert ro(review, shell(f"$r = '{app}'; $env:GIT_PAGER = 'cat'; git -C $r log -3", tool="PowerShell")) is None
+    assert ro(review, shell(f'r="{app}"; git -C "$r" log -3')) is None
+    # the variable names the repository: a write through it is denied
+    assert ro(review, shell(f'$r = "{app}"; git -C $r commit -am x', tool="PowerShell"))[0] == "deny"
+    assert ro(review, shell(f'$r = "{app}"; Remove-Item "$r/src/cache.py"', tool="PowerShell"))[0] == "deny"
+    assert ro(review, shell(f'r={app}; rm -rf ${{r}}/src'))[0] == "deny"
+    # an unresolved target on a line that names the repository is denied
+    assert ro(review, shell(f'$r = Get-Item "{app}"; Remove-Item $r', tool="PowerShell"))[0] == "deny"
+    assert ro(review, shell(f'git -C {app} log -1; rm -rf $(echo {app})/src'))[0] == "deny"
+
+
+@pytest.mark.parametrize("args, readonly", [
+    ("", True), ("-a", True), ("-r", True), ("-vv", True), ("--show-current", True), ("--list 'feat*'", True),
+    ("--contains HEAD", True), ("--merged main", True), ("--format %(refname) --sort -committerdate", True),
+    ("feature", False), ("feature HEAD~1", False), ("-a feature", False), ("-f feature", False), ("-d old", False),
+    ("--track feature origin/main", False),
+])
+def test_reviewer_git_branch(review, args, readonly):
+    found = ro(review, shell(f"git -C {review['app']} branch {args}".rstrip()))
+    assert (found is None) == readonly, (args, found)
+
+
+def test_readonly_reason_names_the_temp_path_once(review):
+    reason = guard.readonly_reason(str(review["temp"]))
+    assert f"`git clone <repository> {review['temp']}/<name>`" in reason
+    assert "``" not in reason and reason.count("`") % 2 == 0
+    assert "separate commands" in reason
+    assert "<session temp directory>" in guard.readonly_reason(None)

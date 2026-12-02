@@ -18,6 +18,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 TEAMS = {
@@ -150,6 +151,10 @@ def main(argv=None) -> int:
     ap.add_argument("--reviewer", action="store_true", help="add a reviewer team `qa` that reviews `app`")
     args = ap.parse_args(argv)
     root = Path(args.root).resolve()
+    system_temp = Path(tempfile.gettempdir()).resolve()
+    if root == system_temp or system_temp in root.parents:
+        print(f"warning: {root} lies inside the system temporary directory; the guard's temp rule denies session "
+              "commands that name a path there, so put the sandbox elsewhere", file=sys.stderr)
     if root.exists() and any(root.iterdir()):
         if not args.force:
             raise SystemExit(f"{root} is not empty; pass --force to recreate it")
