@@ -677,3 +677,154 @@ def test_copy_through_a_symlink_into_the_reviewed_repo_is_denied(review):
     except (OSError, NotImplementedError):
         pytest.skip("symlinks not available")
     assert ro(review, shell(f"cp {review['app']}/src/cache.py {link}/x.py"), cwd=review["app"])[0] == "deny"
+
+
+# ---- redirect into the reviewer's own places from any directory (reviewer-redirect-own-places W1-W7, tasks 2.1-2.7)
+
+VERDICT = "F={temp}/verdict.md; cat > \"$F\" <<'EOF2'\n# Verdict\nok > fine; rm -rf src\nEOF2"
+
+
+@pytest.mark.parametrize("where", ["app", "qa"])
+def test_heredoc_into_the_session_temp_from_any_cwd(review, where):
+    line = VERDICT.format(temp=review["temp"])
+    assert ro(review, shell(line), cwd=review[where]) is None, line
+
+
+@pytest.mark.parametrize("slashes", ["native", "forward"])
+def test_heredoc_into_the_session_temp_on_the_real_layout(tmp_path, slashes):
+    review, _ = real_layout(tmp_path)
+    line = VERDICT.format(temp=review["temp"])
+    if slashes == "forward":
+        line = line.replace("\\", "/")
+    assert ro(review, shell(line), cwd=review["app"]) is None, line
+
+
+@pytest.mark.parametrize("redirect", ["> {t}/diff.txt", ">> {t}/diff.txt", "2> {t}/err.txt", ">{t}/diff.txt",
+                                      '> "{t}/diff.txt"', "&> {t}/all.txt", ">| {t}/diff.txt", "1>{t}/diff.txt"])
+@pytest.mark.parametrize("where", ["app", "qa"])
+def test_redirect_of_a_command_naming_the_reviewed_repo(review, redirect, where):
+    t = review["temp"]
+    line = f"git -C {review['app']} show a1 -- src/cache.py {redirect.format(t=t)}; wc -l {t}/diff.txt"
+    assert ro(review, shell(line), cwd=review[where]) is None, line
+
+
+def test_redirect_into_the_reviewers_folder_and_input_redirection(review):
+    qa, app = review["qa"], review["app"]
+    assert ro(review, shell(f"git log -1 > {qa}/notes.md"), cwd=app) is None
+    assert ro(review, shell(f"wc -l < src/cache.py > {qa}/n.txt"), cwd=app) is None
+    assert ro(review, shell("grep x <<< \"$(echo y)\""), cwd=app)[0] == "deny"  # a substitution stays denied
+    assert ro(review, shell("grep -c x <<< 'a x b'"), cwd=app) is None
+
+
+@pytest.mark.parametrize("command", [
+    "git show a1 > out.txt",
+    "git show a1 > ./sub/out.txt",
+    "git show a1 > {app}/out.txt",
+    "git show a1 >{app}/out.txt",
+    'git log -1 > "$UNKNOWN/x.txt"',
+    "git log -1 > $(echo x)",
+    "git log -1 > `echo x`",
+    "git log -1 > {temp}/*.txt",
+    "git log -1 >",
+    "git log -1 | tee {temp}/x",
+    "git log -1 >&file",
+    "git log -1 <> {temp}/x",
+    "git log -1>{temp}/x.txt",                        # a redirection glued to a word: not understood
+    "git log -1 > {temp}/../../../repos/app/x.txt",
+    "git commit -am x > {temp}/x.txt",                # the command itself writes
+])
+def test_redirect_outside_own_places_is_denied(review, command):
+    text = command.format(app=review["app"], temp=review["temp"])
+    decision, reason, rule = ro(review, shell(text), cwd=review["app"])
+    assert (decision, rule) == ("deny", "readonly"), text
+    assert "git clone" in reason
+
+
+def test_redirect_named_from_elsewhere_is_denied(review):
+    """A target in the reviewed repository makes the line touch it, also glued to the `>` (W5)."""
+    for line in (f"cd {review['temp']}; echo x > {review['app']}/f", f"echo x >{review['app']}/f",
+                 f"echo x 2>>{review['app']}/f"):
+        assert ro(review, shell(line))[0] == "deny", line
+
+
+def test_redirect_through_a_symlink_into_the_reviewed_repo_is_denied(review):
+    link = review["temp"] / "link"
+    try:
+        os.symlink(review["app"], link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not available")
+    assert ro(review, shell(f"git log -1 > {link}/x.txt"), cwd=review["app"])[0] == "deny"
+    assert ro(review, shell(f"git log -1 | Out-File {link}/x.txt", tool="PowerShell"), cwd=review["app"])[0] == "deny"
+
+
+def test_redirect_after_a_cd_to_an_unknown_directory(review):
+    t = review["temp"]
+    assert ro(review, shell(f"cd {review['app']} && cd - && git log -1 > x.txt"))[0] == "deny"
+    assert ro(review, shell(f"cd {review['app']} && cd - && git log -1 > {t}/x.txt")) is None
+
+
+@pytest.mark.parametrize("command", [
+    "git show a1 | Out-File {t}\\x.txt",
+    "git show a1 | Out-File -FilePath {t}\\x.txt -Encoding utf8",
+    "git show a1 | Out-File -FilePath:{t}\\x.txt -Append",
+    "git show a1 | out-file -fi {t}\\x.txt -Width 200 -NoNewline",
+    "Set-Content -Path {t}\\x.txt -Value y",
+    "Set-Content -LiteralPath {t}\\x.txt y -Force",
+    "Add-Content {qa}\\notes.md y",
+    "git log -1 | sc {t}\\x.txt",
+    "git log -1 | ac -LP {t}\\x.txt -Confirm:$false",
+    "Set-Content -Path {t}\\a.txt, {t}\\b.txt -Value y",
+    "git log -1 > {t}\\x.txt",
+    "git log -1 *> {t}\\x.txt",
+    "$f = '{t}\\x.txt'; git log -1 | Out-File $f",
+])
+def test_powershell_output_into_own_places(review, command):
+    text = command.format(t=review["temp"], qa=review["qa"])
+    assert ro(review, shell(text, tool="PowerShell"), cwd=review["app"]) is None, text
+
+
+@pytest.mark.parametrize("command", [
+    "git show a1 | Out-File {app}\\x.txt",
+    "git show a1 | Set-Content x.txt",
+    "Set-Content -Path {t}\\x -Filter *",
+    "Set-Content -Path {t}\\x -Credential c -Value y",
+    "Set-Content -Path {t}\\x -ErrorAction Stop -Value y",       # common parameters are not known: fail closed
+    "Set-Content -P {t}\\x -Value y",                            # ambiguous prefix
+    "Set-Content -Path {t}\\x.txt, {app}\\y.txt -Value y",
+    "Set-Content {t}\\x.txt y z",
+    "git show a1 | Out-File",
+    "git show a1 | Out-File -FilePath",
+    "git show a1 | Out-File $other",
+    "git show a1 | Tee-Object {t}\\x.txt",
+    "git show a1 | Out-File {t}\\*.txt",
+    "git log -1 > {app}\\x.txt",
+])
+def test_powershell_output_outside_own_places_is_denied(review, command):
+    text = command.format(t=review["temp"], app=review["app"])
+    assert ro(review, shell(text, tool="PowerShell"), cwd=review["app"])[0] == "deny", text
+
+
+def test_sc_is_set_content_only_in_powershell(review):
+    assert ro(review, shell(f"sc {review['temp']}/x.txt y"), cwd=review["app"])[0] == "deny"
+
+
+def test_checks_reviewer_redirects_only_into_own_places(review):
+    env, t = checks(review), review["temp"]
+    assert ro_env(review, env, f"{LEDGER} > {t}/l.txt") is None
+    assert ro_env(review, env, f"{LEDGER} --verbose 2>&1 >> {t}/l.txt") is None
+    assert ro_env(review, env, f"{LEDGER} > out.txt")[0] == "deny"
+    assert ro_env(review, env, f"python tools/ledger.py > {t}/l.txt")[0] == "deny"
+    assert ro_env(review, env, f"{LEDGER} | tee {t}/l.txt")[0] == "deny"
+    # strict mode judges the same redirect of a read-only command the same way
+    assert ro_env(review, review["env"], f"git log -1 > {t}/l.txt") is None
+
+
+def test_multi_line_loop_naming_the_reviewed_repo_stays_denied(review):
+    script = (f"for f in a b; do\n  git -C {review['app']} show HEAD:$f > {review['temp']}/$f.txt\ndone")
+    assert ro(review, shell(script))[0] == "deny"
+
+
+def test_non_reviewer_redirect_into_system_temp_is_still_the_temp_rule(setup):
+    found = decide(setup, shell(f"git log -1 > {setup['system']}/x.txt"))
+    assert found[0] == "deny" and found[2] == "temp"
+    assert decide(setup, shell(f"git log -1 > {setup['temp']}/x.txt")) is None

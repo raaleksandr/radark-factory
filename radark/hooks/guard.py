@@ -17,10 +17,14 @@ directory of the segments after it and a literal assignment names its value in l
 How strict it is comes from the reviewer's configuration (reviewer-readonly-mode M4): `HARNESS_READONLY_MODE` is
 `strict` (the default, also when missing or unknown) or `checks`; in checks mode `HARNESS_READONLY_ALLOW` (a JSON array
 of command prefixes) names commands that also count as read-only, matched word by word (M2). An unreadable setting
-means strict: it can only deny more. Output redirection and file writes stay denied in every mode. A separator or a
-redirect inside quotes is text (M8); `cp`, `Copy-Item` and `mkdir` whose targets all lie in the reviewer's own folder
-or the session temp directory count as read-only for the reviewed repository (M9); a command substitution in a
-pipeline that touches it is denied (M10).
+means strict: it can only deny more. Output redirection and file writes outside the reviewer's own places stay denied
+in every mode. A separator or a redirect inside quotes is text (M8); `cp`, `Copy-Item` and `mkdir` whose targets all
+lie in the reviewer's own folder or the session temp directory count as read-only for the reviewed repository (M9); a
+command substitution in a pipeline that touches it is denied (M10). An output redirection (`>`, `>>`, `>|`, `N>`,
+`&>`, `*>`) and `Out-File` / `Set-Content` / `Add-Content` count as a write into the reviewer's own places, from any
+directory, when every written path resolves there and not into a reviewed repository (reviewer-redirect-own-places
+W1-W4); an unresolved or wildcard target, `tee` / `Tee-Object` and an unknown cmdlet parameter deny. Input
+redirections and heredocs read.
 
 Anything else prints nothing, so the permission mode decides exactly as before. An allow is given only for a single
 simple command (no `;`, `&&`, `||`, `|`, `&`, newline, backtick, `$(`, redirection), so it covers exactly the
@@ -183,7 +187,7 @@ def tokens(segment: str) -> list[str] | None:
         parts = shlex.split(segment, posix=False)
     except ValueError:
         return None
-    return [p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in "'\"" else p for p in parts]
+    return [_strip(p) for p in parts]
 
 
 def discard_rule(argv: list[str], cwd: str, env: dict) -> str | None:
@@ -469,7 +473,7 @@ BRANCH_WRITE = ("-d", "-D", "-m", "-M", "-c", "-C", "-f", "--force", "--delete",
 BRANCH_LIST = ("-l", "--list", "-v", "-vv", "--verbose", "--contains", "--no-contains", "--merged", "--no-merged",
                "--points-at", "--show-current")
 BRANCH_VALUE = ("--format", "--sort", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at")
-SEPARATOR = re.compile(r"(&&|\|\||;|\||&|\n|\r)")
+SEPARATOR = re.compile(r"(&&|\|\||;|(?<!>)\||&(?!>)|\n|\r)")  # `&>` and `>|` are redirections, not separators
 CD_NAMES = ("cd", "chdir", "pushd", "set-location", "sl", "push-location")
 POP_NAMES = ("popd", "pop-location")
 ASSIGN_PS = re.compile(r"""^\$((?:env:)?[A-Za-z_]\w*)\s*=\s*("[^"$`]*"|'[^']*'|[^\s"'$`;|&()<>]+)$""", re.IGNORECASE)
@@ -478,7 +482,17 @@ VAR_USE = re.compile(r"\$\{((?:env:)?[A-Za-z_]\w*)\}|\$((?:env:)?[A-Za-z_]\w*)",
 UNRESOLVED = re.compile(r"\$\{?(?:env:)?[A-Za-z_]|\$\(|`", re.IGNORECASE)
 SUBST_SH = re.compile(r"\$\(|`|[<>]\(")
 SUBST_PS = re.compile(r"[$@]\(")
-WRITES_OUTPUT = re.compile(r">|\bout-file\b|\bset-content\b|\badd-content\b|\btee\b|\btee-object\b", re.IGNORECASE)
+TEE_NAMES = ("tee", "tee-object")  # write and pass on: stay denied in a touched pipeline (W4)
+OUT_NAMES = ("out-file", "set-content", "add-content")
+OUT_ALIASES = ("sc", "ac")  # PowerShell only: in Bash `sc` is the Windows service tool
+# a redirection token as the shell reads it, unquoted (reviewer-redirect-own-places W1); the group is an attached target
+REDIRECT_OUT = re.compile(r"^(?:\d|&|\*)?>(?:>|\|)?(.*)$", re.DOTALL)
+REDIRECT_IN = re.compile(r"^(?:<<<|<<-?|\d?<)(.*)$", re.DOTALL)
+GLOB = re.compile(r"[*?\[]")
+# Out-File / Set-Content / Add-Content parameters (W3): the written path, values skipped, switches
+OUT_PATH_PARAMS = ("filepath", "path", "literalpath", "pspath", "lp")
+OUT_VALUE_PARAMS = ("encoding", "width", "inputobject", "value", "stream")
+OUT_SWITCHES = ("append", "noclobber", "nonewline", "force", "passthru", "whatif", "confirm")
 
 
 def readonly_roots(env: dict) -> list[str]:
@@ -644,11 +658,122 @@ def _copy_targets(name: str, args: list[str]) -> list[str] | None:
     return [dest] if dest else None
 
 
+def _strip(p: str) -> str:
+    return p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in "'\"" else p
+
+
+def raw_tokens(segment: str) -> list[str] | None:
+    """The words of a segment with their quotes, so a quoted `>` is told from a redirection (M8)."""
+    try:
+        return shlex.split(segment, posix=False)
+    except ValueError:
+        return None
+
+
+def _redirections(raw: list[str], expand) -> tuple[list[str], list[str]] | None:
+    """(command words, output-redirection targets) of one segment (reviewer-redirect-own-places W1), or None when a
+    redirection is not understood: one without a target, `>&word`, `<>`, a `>` inside a word. Input redirections and
+    heredoc openers read and are dropped; their bodies are already removed by `strip_text`."""
+    words, targets, i = [], [], 0
+    while i < len(raw):
+        tok = raw[i]
+        out = REDIRECT_OUT.match(tok)
+        m = out or REDIRECT_IN.match(tok)
+        if not m:
+            if ">" in _unquoted(tok):
+                return None  # `a>b`, `"x">y`: a redirection glued to a word
+            words.append(expand(_strip(tok)))
+            i += 1
+            continue
+        rest = m.group(1)
+        if not rest:
+            if i + 1 >= len(raw):
+                return None
+            i += 1
+            rest = raw[i]
+            if REDIRECT_OUT.match(rest) or REDIRECT_IN.match(rest):
+                return None
+        if rest.startswith("&") or re.search(r"[<>]", _unquoted(rest)):
+            return None
+        if out:
+            targets.append(expand(_strip(rest)))
+        i += 1
+    return words, targets
+
+
+def _own_target(path: str, own: list[str], roots: list[str], cwds: list[str], unsure: bool = False) -> bool:
+    """A written path lies in the reviewer's own places from every possible cwd (W2: M9's `_only_inside`); a wildcard,
+    a quote left by an unbalanced word, or a relative path after a `cd` to an unknown directory does not."""
+    if not path or GLOB.search(path) or any(q in path for q in "'\""):
+        return False
+    if unsure and not os.path.isabs(_native(path)):
+        return False
+    return _only_inside(path, own, roots, cwds)
+
+
+OUT_ALIAS_OF = {"pspath": "literalpath", "lp": "literalpath"}
+
+
+def _out_targets(args: list[str]) -> list[str] | None:
+    """The paths an `Out-File` / `Set-Content` / `Add-Content` writes (W3), or None when they are not known: a named
+    parameter matched by unambiguous prefix (an unknown one: None), else the first positional argument; one more
+    positional argument (the value or the encoding) is accepted. A comma list names several paths."""
+    names = OUT_PATH_PARAMS + OUT_VALUE_PARAMS + OUT_SWITCHES
+    paths: list[str] = []
+    plain: list[list[str]] = []
+    named, i = False, 0
+
+    def values(i: int, first: str) -> tuple[int, list[str]]:
+        got = [first]
+        while got[-1].endswith(",") and i + 1 < len(args):  # `-Path a, b`
+            i += 1
+            got.append(args[i])
+        return i, [_strip(x.strip()) for v in got for x in v.split(",") if x.strip()]
+
+    while i < len(args):
+        a = args[i]
+        if a.startswith("-") and len(a) > 1:
+            key, colon, inline = a[1:].partition(":")
+            low = key.lower()
+            hits = {OUT_ALIAS_OF.get(n, n) for n in names if n == low} or \
+                {OUT_ALIAS_OF.get(n, n) for n in names if n.startswith(low)}
+            if len(hits) != 1:
+                return None  # unknown or ambiguous: fail closed
+            hit = hits.pop()
+            if hit in OUT_SWITCHES:
+                i += 1
+                continue
+            if colon:
+                value = inline
+            elif i + 1 < len(args):
+                i += 1
+                value = args[i]
+            else:
+                return None
+            i, vals = values(i, value)
+            if hit in OUT_PATH_PARAMS:
+                if named:
+                    return None
+                named, paths = True, vals
+        else:
+            i, vals = values(i, a)
+            plain.append(vals)
+        i += 1
+    if not named:
+        if not plain:
+            return None
+        paths = plain.pop(0)
+    if len(plain) > 1:
+        return None
+    return paths or None
+
+
 def _segment_readonly(argv: list[str], cwds: list[str], roots: list[str], allow: list[list[str]] | None = None,
-                      own: list[str] | None = None) -> bool:
+                      own: list[str] | None = None, ps: bool = False, unsure: bool = False) -> bool:
     """One command of a shell line only reads (the read-only allowlist of design R9), or, in checks mode, starts with
     an allow entry of the reviewer (reviewer-readonly-mode M3), or copies / makes directories only in the reviewer's
-    own places (M9)."""
+    own places (M9), or writes with `Out-File` / `Set-Content` / `Add-Content` only there (reviewer-redirect-own-places
+    W3). `argv` holds the command words without redirections (W1)."""
     while argv and ASSIGN_SH.match(argv[0]):  # `X=1 cmd ...`: the assignment itself writes nothing
         argv = argv[1:]
     if not argv:
@@ -660,6 +785,9 @@ def _segment_readonly(argv: list[str], cwds: list[str], roots: list[str], allow:
     if own and name.removesuffix(".exe") in COPY_NAMES + MKDIR_NAMES:
         targets = _copy_targets(name.removesuffix(".exe"), args)
         return bool(targets) and all(_only_inside(t, own, roots, cwds) for t in targets)
+    if own and (name in OUT_NAMES or (ps and name in OUT_ALIASES)):
+        targets = _out_targets(args)
+        return bool(targets) and all(_own_target(t, own, roots, cwds, unsure) for t in targets)
     if name in ("git", "git.exe"):
         i = 0
         while i < len(args) and args[i].startswith("-") and args[i] not in ("--version", "--help"):
@@ -685,7 +813,7 @@ def _segment_readonly(argv: list[str], cwds: list[str], roots: list[str], allow:
     if name == "sed":
         return not any(a.startswith("-i") or a.startswith("--in-place") for a in args)
     if name == "xargs":
-        return len(args) > 0 and _segment_readonly(args, cwds, roots, allow, own)
+        return len(args) > 0 and _segment_readonly(args, cwds, roots, allow, own, ps, unsure)
     return name in RO_READERS or name.removesuffix(".exe") in RO_READERS
 
 
@@ -714,7 +842,9 @@ def readonly_rule(tool: str, tool_input: dict, cwd: str, env: dict) -> tuple[str
     `Set-Location` sets the directory of the segments after it (only to a directory that exists, or when they run
     only after it succeeded: otherwise both directories count), a plain assignment of a literal (`$r = "..."`,
     `r=...`) is read-only and names its value in later `$r`; a pipeline that works in or names a reviewed repository
-    must consist of read-only commands without output redirection."""
+    must consist of read-only commands whose output redirections all write into the reviewer's own places
+    (reviewer-redirect-own-places W4); the `checks` allow list is matched against the command words without the
+    redirections (W6)."""
     roots = readonly_roots(env)
     if not roots:
         return None
@@ -760,13 +890,23 @@ def readonly_rule(tool: str, tool_input: dict, cwd: str, env: dict) -> tuple[str
                 argv = []
             elif argv is not None:
                 argv = [expand(a) for a in argv]
+            if argv is None:
+                parsed = None
+            elif not argv:
+                parsed = ([], [])
+            else:
+                found = raw_tokens(raw)
+                parsed = _redirections(found, expand) if found is not None else None
             hidden = argv is None or (any(UNRESOLVED.search(a) for a in argv) and line_names)
             touched = (hidden or (unknown and line_names) or _names_root(raw, roots)
                        or any(_in_roots(c, roots, c) for c in cwds)
                        or any(_in_roots(_native(a), roots, c) for a in argv for c in cwds
                               if a and not a.startswith("-") and ("/" in a or "\\" in a or a.startswith(".")
-                                                                 or a.startswith("~"))))
-            pipelines[-1].append((raw, argv, touched, list(cwds)))
+                                                                 or a.startswith("~")))
+                       # a redirect target in a reviewed repository, also glued to its `>` (W5)
+                       or (parsed is not None and any(_in_roots(_native(t), roots, c) for t in parsed[1] for c in cwds
+                                                      if t)))
+            pipelines[-1].append((raw, argv, touched, list(cwds), parsed, unknown))
             is_cd, target = _cd_target(argv or [])
             name = os.path.basename(argv[0]).lower() if argv else ""
             if is_cd:
@@ -787,12 +927,17 @@ def readonly_rule(tool: str, tool_input: dict, cwd: str, env: dict) -> tuple[str
         if sep != "|":
             pipelines.append([])
     for pipeline in pipelines:
-        if not any(touched for _, _, touched, _ in pipeline):
+        if not any(entry[2] for entry in pipeline):
             continue
-        if any(WRITES_OUTPUT.search(_unquoted(raw)) or subst.search(raw) for raw, _, _, _ in pipeline):
-            return "deny", reason
-        for _, argv, _, where in pipeline:
-            if argv is None or (argv and not _segment_readonly(argv, where, roots, allow, own)):
+        for raw, argv, _, where, parsed, unsure in pipeline:
+            if argv is None or parsed is None or subst.search(raw):
+                return "deny", reason
+            words, targets = parsed
+            if not all(_own_target(t, own, roots, where, unsure) for t in targets):  # W2
+                return "deny", reason
+            if words and os.path.basename(words[0]).lower().removesuffix(".exe") in TEE_NAMES:
+                return "deny", reason
+            if words and not _segment_readonly(words, where, roots, allow, own, fold, unsure):
                 return "deny", reason
     return None
 

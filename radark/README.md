@@ -831,7 +831,8 @@ pipeline without a reviewer works exactly as before. The cycle uses only existin
 `--add-dir` and named to the hooks in `HARNESS_READONLY`. The guard hook (rule `readonly`, on `Write`, `Edit`,
 `NotebookEdit`, `Bash`, `PowerShell`) denies a file write outside the reviewer's folder and the session temp directory,
 and a shell command that runs in or names a reviewed repository unless every part of it only reads (`git
-log/show/diff/status/blame/…`, `git clone <repository> <folder outside it>`, file readers, no output redirection);
+log/show/diff/status/blame/…`, `git clone <repository> <folder outside it>`, file readers, output redirected only
+into the reviewer's own places);
 the deny reason names the allowed way (clone into the session temp directory to run a check). The rule reads a line
 segment by segment, as the shell runs it: Claude Code keeps the shell's directory between calls, so a leading `cd` /
 `pushd` / `Set-Location` / `sl` / `Push-Location` to an existing directory outside the reviewed repositories (or one the
@@ -845,7 +846,16 @@ backtick or `<(...)` in Bash, `$(...)` / `@(...)` in PowerShell) in a command th
 "^-|^=="` passes). Copying out of a reviewed repository is reading it: `cp`, `Copy-Item` and `mkdir` pass when every
 path they write (the last argument, `-t` / `--target-directory`, `-Destination`, each `mkdir` argument) lies in the
 reviewer's folder or the session temp directory, from the directory they run in and through symlinks; `cp -l` / `-s`
-(links back to the source) and a target that is not known stay denied. `git branch` reads only without a name or
+(links back to the source) and a target that is not known stay denied. Saving output is a write into the reviewer's
+own places, from any directory: an output redirection (Bash `>`, `>>`, `>|`, `1>`, `2>`, `&>`, `&>>`; PowerShell `>`,
+`>>`, `2>`, `*>`) and `Out-File`, `Set-Content` / `sc`, `Add-Content` / `ac` (the path from `-FilePath`, `-Path`,
+`-LiteralPath` or the first positional argument) pass when every written path resolves into the reviewer's folder or
+the session temp directory, from every directory the command may run in and through symlinks, so `F=<temp>/verdict.md;
+cat > "$F" <<'EOF'` and `git -C <repository> show <commit> -- <file> > <temp>/diff.txt` pass also with the shell in the
+repository. A target in the repository (`> out.txt` there, `> <repository>/x`), a target that is not known (an unknown
+variable such as `$TEMP`, `$(...)`, a backtick, a wildcard, an unknown cmdlet parameter such as `-Filter` or
+`-ErrorAction`), a redirection glued to a word (`a>b`), `tee` / `Tee-Object` and a command that is not read-only stay
+denied; input redirection, heredocs and here-strings are reading. `git branch` reads only without a name or
 in list mode (`-l/--list`, `-v`, `--contains`, `--merged`, `--points-at`, `--show-current`, ...). As a backstop the
 dispatcher compares the reviewed repositories' branch heads and `git status --porcelain` before and after each reviewer
 session: a difference is a `readonly_violation`; the verdict does not count (the request is returned to the reviewer)
@@ -862,10 +872,13 @@ without directory, case and `.exe` when the entry's program has no `/`, so `pyth
 match `python`; other words compare exactly). `python tools/ledger.py --check --verbose` matches the entry
 `python tools/ledger.py --check`; `python tools/ledger.py --checkall`, `python tools/ledger.py` and `python
 tools/other.py --check` do not. Trailing words are allowed, so write entries specific enough that no extra argument
-can make them write. In every mode output redirection, `tee`/`Out-File`/`Set-Content`, a command with an unresolved
+can make them write. In every mode output redirection and `Out-File`/`Set-Content`/`Add-Content` outside the
+reviewer's own places, `tee`/`Tee-Object`, a command with an unresolved
 `$(...)`, backtick or variable, every command not on a list (`git commit`, an editor, an unlisted script) and file
 writes outside the reviewer's folder and the session temp directory stay denied; the deny reason of a reviewer in
-checks mode names its allowed commands. The verdict and act prompts follow the mode: a strict reviewer gets the
+checks mode names its allowed commands. A redirect is judged the same way in both modes, the allow list matched against
+the command without its redirections: `python tools/ledger.py --check > <temp>/ledger.txt` passes, `... --check >
+out.txt` in the repository does not. The verdict and act prompts follow the mode: a strict reviewer gets the
 paragraph above (the clone for every check), a checks reviewer additionally the list of commands it may run in
 place. The before/after comparison runs for every mode: an allowed command that changes the repository still voids
 the verdict. The dispatcher passes the mode to the hooks as `HARNESS_READONLY_MODE` and the list as
