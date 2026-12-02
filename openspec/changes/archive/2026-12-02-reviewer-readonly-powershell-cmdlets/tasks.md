@@ -89,3 +89,8 @@
 - Full suite (4.1): 1683 passed, 1 failed — `test_parallel.py::test_idle_ask_next_to_a_long_apply` (prompt lacked the
   "Work in progress right now" line); it passes alone and with its whole file (50 passed): flaky, unrelated to the
   guard, reported per AGENTS.md §10, not retried away or skipped.
+
+## Notes (archive)
+
+- Archived after the author closed HO-20261202-7siw; the delta for `Read-only reviewer sessions` was synced into
+  `openspec/specs/harness-dispatcher/spec.md` (requirement text replaced, five scenarios added).
