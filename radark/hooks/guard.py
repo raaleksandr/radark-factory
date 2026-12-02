@@ -24,7 +24,11 @@ command substitution in a pipeline that touches it is denied (M10). An output re
 `&>`, `*>`) and `Out-File` / `Set-Content` / `Add-Content` count as a write into the reviewer's own places, from any
 directory, when every written path resolves there and not into a reviewed repository (reviewer-redirect-own-places
 W1-W4); an unresolved or wildcard target, `tee` / `Tee-Object` and an unknown cmdlet parameter deny. Input
-redirections and heredocs read.
+redirections and heredocs read. In PowerShell (reviewer-readonly-powershell-cmdlets P1-P6) the reading cmdlets also
+include `ForEach-Object`, `Format-*` (an explicit list), `Get-Member`, `Group-Object`, `Out-Null`, ...; a statement
+that only reads a value (`$x.Prop`, `$_`, a literal, joined by comparison operators) reads; `$x = <pipeline>` reads
+when the pipeline does and leaves `$x` unknown; every script block `{ ... }` is judged like a line of its own, so a
+writing block denies on any command; a grouping `( ... )`, a method call and a type literal deny.
 
 Anything else prints nothing, so the permission mode decides exactly as before. An allow is given only for a single
 simple command (no `;`, `&&`, `||`, `|`, `&`, newline, backtick, `$(`, redirection), so it covers exactly the
@@ -466,6 +470,23 @@ RO_READERS = {"cat", "head", "tail", "ls", "dir", "wc", "grep", "rg", "find", "s
               "push-location", "pop-location", "write-output", "write-host", "select-object", "select",
               "where-object", "where", "sort-object", "sort", "format-table", "ft", "format-list", "fl", "out-string",
               "get-filehash", "compare-object", "split-path", "join-path", "get-itemproperty"}
+# PowerShell-only readers (reviewer-readonly-powershell-cmdlets P1): `fc` in Bash is the history editor, `%` / `?`
+# mean nothing there. An explicit list, not a `format-` prefix: an unknown name fails closed.
+PS_READERS = {"foreach-object", "%", "foreach", "?", "format-wide", "fw", "format-custom", "fc", "format-hex", "fhx",
+              "out-host", "oh", "out-null", "get-member", "gm", "group-object", "group", "convertto-json",
+              "convertfrom-json"}
+# a PowerShell value statement (P4): operands joined by operators
+PS_VAR = re.compile(r"^\$(?:\{[^{}]+\}|(?:env:)?[A-Za-z_]\w*|_)(?:\.[A-Za-z_]\w*|\[[^\[\]()]*\])*$", re.IGNORECASE)
+PS_NUMBER = re.compile(r"^-?(?:0x[0-9a-f]+|\d+(?:\.\d+)?)(?:[kmgtp]b)?$", re.IGNORECASE)
+PS_BAREWORD = re.compile(r"^[\w.*?/\\:~-]+$")
+PS_COMPARE = {f"-{p}{op}" for p in ("", "c", "i")
+              for op in ("eq", "ne", "gt", "ge", "lt", "le", "like", "notlike", "match", "notmatch", "contains",
+                         "notcontains", "in", "notin")} | {"-is", "-isnot"}
+PS_LOGIC = {"-and", "-or", "-xor", ","}
+PS_UNARY = {"-not", "!"}
+# `$name = <rest>` that is not a literal assignment (P5); `+=`, a cast or `==` do not match
+ASSIGN_PIPE = re.compile(r"^\$(\{[^{}]+\}|(?:env:)?[A-Za-z_]\w*)\s*=(?![=])\s*(.*)$", re.IGNORECASE | re.DOTALL)
+HASH_ENTRY = re.compile(r"""^\s*([A-Za-z_]\w*|'[^']*'|"[^"$`]*")\s*=\s*(.*?)\s*$""", re.DOTALL)
 QUIET = re.compile(r"\d?>&\d|\d?>\s*(?:/dev/null|nul|\$null)(?=\s|$|;|\||&)", re.IGNORECASE)
 # `git branch` lists only with no name, or with a flag that puts it in list mode (a name is then a pattern)
 BRANCH_WRITE = ("-d", "-D", "-m", "-M", "-c", "-C", "-f", "--force", "--delete", "--move", "--copy",
@@ -539,8 +560,10 @@ def _branch_readonly(rest: list[str]) -> bool:
 def split_line(text: str, tool: str) -> list[str]:
     """`SEPARATOR.split(text)` that leaves separators inside quotes alone (reviewer-readonly-mode M8):
     `grep -E "^-|^=="` is one command. Quotes as the shell reads them: Bash escapes with `\\` (not inside single
-    quotes), PowerShell with a backtick. Unbalanced quotes: the plain split, which can only cut more."""
-    bash, parts, buf, quote, i, n = tool != "PowerShell", [], [], None, 0, len(text)
+    quotes), PowerShell with a backtick. Unbalanced quotes: the plain split, which can only cut more. In PowerShell
+    braces nest (reviewer-readonly-powershell-cmdlets P2): a separator inside `{ ... }` does not cut the line; an
+    unbalanced brace means the plain split as well."""
+    bash, parts, buf, quote, i, n, depth = tool != "PowerShell", [], [], None, 0, len(text), 0
     escape = "\\" if bash else "`"
     while i < n:
         c = text[i]
@@ -554,7 +577,11 @@ def split_line(text: str, tool: str) -> list[str]:
             quote = None if c == '"' else quote
         elif c in "'\"":
             quote = c
-        else:
+        elif not bash and c in "{}":
+            depth += 1 if c == "{" else -1
+            if depth < 0:
+                return SEPARATOR.split(text)
+        elif depth == 0:
             m = SEPARATOR.match(text, i)
             if m:
                 parts += ["".join(buf), m.group(0)]
@@ -562,7 +589,7 @@ def split_line(text: str, tool: str) -> list[str]:
                 continue
         buf.append(c)
         i += 1
-    if quote:
+    if quote or depth:
         return SEPARATOR.split(text)
     return parts + ["".join(buf)]
 
@@ -670,10 +697,11 @@ def raw_tokens(segment: str) -> list[str] | None:
         return None
 
 
-def _redirections(raw: list[str], expand) -> tuple[list[str], list[str]] | None:
+def _redirections(raw: list[str], expand, keep: bool = False) -> tuple[list[str], list[str]] | None:
     """(command words, output-redirection targets) of one segment (reviewer-redirect-own-places W1), or None when a
     redirection is not understood: one without a target, `>&word`, `<>`, a `>` inside a word. Input redirections and
-    heredoc openers read and are dropped; their bodies are already removed by `strip_text`."""
+    heredoc openers read and are dropped; their bodies are already removed by `strip_text`. `keep`: the command words
+    as written, with their quotes."""
     words, targets, i = [], [], 0
     while i < len(raw):
         tok = raw[i]
@@ -682,7 +710,7 @@ def _redirections(raw: list[str], expand) -> tuple[list[str], list[str]] | None:
         if not m:
             if ">" in _unquoted(tok):
                 return None  # `a>b`, `"x">y`: a redirection glued to a word
-            words.append(expand(_strip(tok)))
+            words.append(tok if keep else expand(_strip(tok)))
             i += 1
             continue
         rest = m.group(1)
@@ -768,6 +796,127 @@ def _out_targets(args: list[str]) -> list[str] | None:
     return paths or None
 
 
+def _match_brace(s: str, i: int) -> int:
+    """The index of the `}` that closes the `{` at `s[i]` (quotes as PowerShell reads them), or -1."""
+    depth, quote, j = 0, None, i
+    while j < len(s):
+        c = s[j]
+        if quote == "'":
+            quote = None if c == "'" else quote
+        elif c == "`":
+            j += 2
+            continue
+        elif quote == '"':
+            quote = None if c == '"' else quote
+        elif c in "'\"":
+            quote = c
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return -1
+
+
+def _ps_hashtable(inner: str) -> list[str] | None:
+    """The script blocks of a hashtable literal `@{ n = 'x'; e = { ... } }` (P3), or None when it holds anything but
+    literal keys, literal values and script blocks."""
+    blocks: list[str] = []
+    parts = split_line(inner, "PowerShell")
+    for k in range(0, len(parts), 2):
+        if k + 1 < len(parts) and parts[k + 1] not in (";", "\n", "\r"):
+            return None
+        if not parts[k].strip():
+            continue
+        m = HASH_ENTRY.match(parts[k])
+        if not m:
+            return None
+        value = m.group(2)
+        if value.startswith("{") and _match_brace(value, 0) == len(value) - 1:
+            blocks.append(value[1:-1])
+        elif not (PS_NUMBER.match(value) or re.fullmatch(r"'[^']*'|\"[^\"$`]*\"|[A-Za-z_][\w.-]*", value)
+                  or value.lower() in ("$true", "$false", "$null")):
+            return None
+    return blocks
+
+
+def _ps_blocks(segment: str) -> tuple[str, list[str]] | None:
+    """A PowerShell segment with every unquoted script block `{ ... }` cut out (left as `{}`), and the blocks; the
+    blocks of a hashtable literal `@{ ... }` likewise (reviewer-readonly-powershell-cmdlets P3). `${name}` is a
+    variable. None when a brace is unbalanced or a hashtable is not understood."""
+    out: list[str] = []
+    blocks: list[str] = []
+    quote, i, n = None, 0, len(segment)
+    while i < n:
+        c = segment[i]
+        if quote == "'":
+            quote = None if c == "'" else quote
+        elif c == "`" and i + 1 < n:
+            out.append(segment[i:i + 2])
+            i += 2
+            continue
+        elif quote == '"':
+            quote = None if c == '"' else quote
+        elif c in "'\"":
+            quote = c
+        elif c == "{":
+            j = _match_brace(segment, i)
+            if j < 0:
+                return None
+            inner = segment[i + 1:j]
+            if i and segment[i - 1] == "$":
+                out.append(segment[i:j + 1])
+            elif i and segment[i - 1] == "@":
+                found = _ps_hashtable(inner)
+                if found is None:
+                    return None
+                blocks += found
+                out.append("{}")
+            else:
+                blocks.append(inner)
+                out.append(" {} ")
+            i = j + 1
+            continue
+        elif c == "}":
+            return None
+        out.append(c)
+        i += 1
+    return "".join(out), blocks
+
+
+def _ps_operand(w: str, after_compare: bool) -> bool:
+    return bool(PS_VAR.match(w) or re.fullmatch(r"'[^']*'|\"[^\"]*\"", w) or PS_NUMBER.match(w)
+                or (after_compare and PS_BAREWORD.match(w)))
+
+
+def _ps_value(words: list[str]) -> bool:
+    """The words (as written, with quotes) form a PowerShell value expression that only reads (P4): operands (a
+    variable with `.Member` / `[index]` parts, a quoted string, a number, a bareword after a comparison) joined by
+    comparison / logical operators or `,`. A call `(`, a type literal, `::`, `&`, an assignment: not a value."""
+    split: list[str] = []
+    for w in words:
+        split += [p for p in re.split(r"(,)", w) if p] if w[:1] not in "'\"" else [w]
+    expect, prev = True, ""
+    for w in split:
+        low = w.lower()
+        if expect:
+            if low in PS_UNARY:
+                prev = low
+                continue
+            w = w.lstrip("!") if len(w) > 1 else w
+            if not _ps_operand(w, prev in PS_COMPARE):
+                return False
+            expect = False
+        elif low in PS_COMPARE or low in PS_LOGIC:
+            expect = True
+        else:
+            return False
+        prev = low
+    return bool(split) and not expect
+
+
 def _segment_readonly(argv: list[str], cwds: list[str], roots: list[str], allow: list[list[str]] | None = None,
                       own: list[str] | None = None, ps: bool = False, unsure: bool = False) -> bool:
     """One command of a shell line only reads (the read-only allowlist of design R9), or, in checks mode, starts with
@@ -814,7 +963,7 @@ def _segment_readonly(argv: list[str], cwds: list[str], roots: list[str], allow:
         return not any(a.startswith("-i") or a.startswith("--in-place") for a in args)
     if name == "xargs":
         return len(args) > 0 and _segment_readonly(args, cwds, roots, allow, own, ps, unsure)
-    return name in RO_READERS or name.removesuffix(".exe") in RO_READERS
+    return name in RO_READERS or name.removesuffix(".exe") in RO_READERS or (ps and name in PS_READERS)
 
 
 def _cd_target(argv: list[str]) -> tuple[bool, str | None]:
@@ -844,7 +993,9 @@ def readonly_rule(tool: str, tool_input: dict, cwd: str, env: dict) -> tuple[str
     `r=...`) is read-only and names its value in later `$r`; a pipeline that works in or names a reviewed repository
     must consist of read-only commands whose output redirections all write into the reviewer's own places
     (reviewer-redirect-own-places W4); the `checks` allow list is matched against the command words without the
-    redirections (W6)."""
+    redirections (W6). In PowerShell a pipeline assignment `$x = <pipeline>` judges the pipeline and forgets `$x`, a
+    value statement reads, and every script block is judged with the same procedure (reviewer-readonly-powershell-
+    cmdlets P3-P5); a segment after the call operator `&` is never a value."""
     roots = readonly_roots(env)
     if not roots:
         return None
@@ -865,48 +1016,113 @@ def readonly_rule(tool: str, tool_input: dict, cwd: str, env: dict) -> tuple[str
     fold = tool == "PowerShell"
     variables: dict[str, str] = {}
 
-    def expand(arg: str) -> str:
+    def expand(arg: str, scope: dict[str, str] | None = None) -> str:
+        names = variables if scope is None else scope
+
         def sub(m: re.Match) -> str:
             key = m.group(1) or m.group(2)
-            return variables.get(key.lower() if fold else key, m.group(0))
+            return names.get(key.lower() if fold else key, m.group(0))
         return VAR_USE.sub(sub, arg)
+
+    def prepare(raw: str, scope: dict[str, str]):
+        """(command words, (words, targets), words as written, script blocks) of one segment; the words are None when
+        the segment is not understood. A literal assignment names its value in `scope`; a PowerShell assignment of a
+        pipeline (P5) forgets the variable and leaves the pipeline as the segment."""
+        assign = ASSIGN_PS.match(raw)
+        argv = tokens(raw)
+        if assign:
+            scope[assign.group(1).lower()] = tokens(assign.group(2))[0] if assign.group(2) else ""
+            return [], ([], []), [], []
+        if argv and ASSIGN_SH.match(raw) and len(argv) == 1:
+            name, _, value = argv[0].partition("=")
+            scope[name.lower() if fold else name] = (tokens(value) or [""])[0]
+            return [], ([], []), [], []
+        blocks: list[str] = []
+        if fold:
+            body, pipe = raw, ASSIGN_PIPE.match(raw)
+            if pipe:
+                scope.pop(pipe.group(1).strip("{}").lower(), None)
+                body = pipe.group(2).strip()
+                if not body:
+                    return None, None, None, []
+            got = _ps_blocks(body)
+            if got is None:
+                return None, None, None, []
+            body, blocks = got
+            argv = tokens(body)
+        else:
+            body = raw
+        if argv is None:
+            return None, None, None, blocks
+        argv = [expand(a, scope) for a in argv]
+        found = raw_tokens(body)
+        if not argv or found is None:
+            return argv, ([], []) if not argv else None, [], blocks
+        parsed = _redirections(found, lambda a: expand(a, scope))
+        written = _redirections(found, str, keep=True)
+        return argv, parsed, written[0] if written else None, blocks
+
+    def judge(raw: str, argv, parsed, written, blocks: list[str], where: list[str], unsure: bool, call: bool,
+              depth: int) -> bool:
+        """One segment of a touched pipeline only reads, and so does every script block in it (P3)."""
+        if argv is None or parsed is None or written is None or subst.search(raw):
+            return False
+        if fold and any("(" in _unquoted(w) for w in written):  # a grouping `( ... )` runs what is inside it
+            return False
+        words, targets = parsed
+        if not all(_own_target(t, own, roots, where, unsure) for t in targets):  # W2
+            return False
+        if words:
+            name = os.path.basename(words[0]).lower().removesuffix(".exe")
+            if name in TEE_NAMES or (depth and name in CD_NAMES + POP_NAMES):
+                return False
+            if not (fold and not call and _ps_value(written)) and \
+                    not _segment_readonly(words, where, roots, allow, own, fold, unsure):
+                return False
+        return all(block_ok(b, where, unsure, depth + 1) for b in blocks)
+
+    def block_ok(text: str, where: list[str], unsure: bool, depth: int) -> bool:
+        """A script block is judged like a line of its own: every segment must read (P3)."""
+        if depth > 16:
+            return False
+        scope, call = dict(variables), False
+        parts = split_line(text, "PowerShell")
+        for k in range(0, len(parts), 2):
+            raw = parts[k].strip()
+            if raw and not judge(raw, *prepare(raw, scope), where, unsure, call, depth):
+                return False
+            call = k + 1 < len(parts) and parts[k + 1] == "&"
+        return True
+
+    def inner_words(blocks: list[str]) -> list[str]:
+        out: list[str] = []
+        for b in blocks:
+            found = tokens(b.replace("{", " ").replace("}", " "))
+            out += [expand(w) for w in found] if found is not None else ["$?"]
+        return out
 
     subst = SUBST_PS if fold else SUBST_SH  # a substitution runs a command of its own (M10)
     parts = split_line(text, tool)
-    cwds, unknown, stack = [cwd], False, []
-    pipelines: list[list[tuple[str, list[str] | None, bool, list[str]]]] = [[]]
+    cwds, unknown, stack, call = [cwd], False, [], False
+    pipelines: list[list[tuple]] = [[]]
     for k in range(0, len(parts), 2):
         raw = parts[k].strip()
         sep = parts[k + 1] if k + 1 < len(parts) else ""
         if raw:
-            assign = ASSIGN_PS.match(raw)
-            argv = tokens(raw)
-            if assign:
-                variables[assign.group(1).lower()] = tokens(assign.group(2))[0] if assign.group(2) else ""
-                argv = []
-            elif argv and ASSIGN_SH.match(raw) and len(argv) == 1:
-                name, _, value = argv[0].partition("=")
-                variables[name.lower() if fold else name] = (tokens(value) or [""])[0]
-                argv = []
-            elif argv is not None:
-                argv = [expand(a) for a in argv]
-            if argv is None:
-                parsed = None
-            elif not argv:
-                parsed = ([], [])
-            else:
-                found = raw_tokens(raw)
-                parsed = _redirections(found, expand) if found is not None else None
-            hidden = argv is None or (any(UNRESOLVED.search(a) for a in argv) and line_names)
+            argv, parsed, written, blocks = prepare(raw, variables)
+            inner = inner_words(blocks)
+            hidden = argv is None or (any(UNRESOLVED.search(a) for a in argv + inner) and line_names)
             touched = (hidden or (unknown and line_names) or _names_root(raw, roots)
                        or any(_in_roots(c, roots, c) for c in cwds)
-                       or any(_in_roots(_native(a), roots, c) for a in argv for c in cwds
+                       or any(_in_roots(_native(a), roots, c) for a in argv + inner for c in cwds
                               if a and not a.startswith("-") and ("/" in a or "\\" in a or a.startswith(".")
                                                                  or a.startswith("~")))
                        # a redirect target in a reviewed repository, also glued to its `>` (W5)
                        or (parsed is not None and any(_in_roots(_native(t), roots, c) for t in parsed[1] for c in cwds
                                                       if t)))
-            pipelines[-1].append((raw, argv, touched, list(cwds), parsed, unknown))
+            pipelines[-1].append((raw, argv, touched, list(cwds), parsed, unknown, written, blocks, call))
+            if any(os.path.basename(w).lower() in CD_NAMES + POP_NAMES for w in inner):
+                unknown = True  # a block that changes the directory: the rest of the line runs somewhere unknown
             is_cd, target = _cd_target(argv or [])
             name = os.path.basename(argv[0]).lower() if argv else ""
             if is_cd:
@@ -924,20 +1140,14 @@ def readonly_rule(tool: str, tool_input: dict, cwd: str, env: dict) -> tuple[str
                     cwds, unknown = list(dict.fromkeys(back + (cwds if sep in ("|", "&") else []))), was_unknown
                 else:
                     unknown = True
+        call = fold and sep == "&"  # PowerShell `& <command>`: the call operator, never a value
         if sep != "|":
             pipelines.append([])
     for pipeline in pipelines:
         if not any(entry[2] for entry in pipeline):
             continue
-        for raw, argv, _, where, parsed, unsure in pipeline:
-            if argv is None or parsed is None or subst.search(raw):
-                return "deny", reason
-            words, targets = parsed
-            if not all(_own_target(t, own, roots, where, unsure) for t in targets):  # W2
-                return "deny", reason
-            if words and os.path.basename(words[0]).lower().removesuffix(".exe") in TEE_NAMES:
-                return "deny", reason
-            if words and not _segment_readonly(words, where, roots, allow, own, fold, unsure):
+        for raw, argv, _, where, parsed, unsure, written, blocks, called in pipeline:
+            if not judge(raw, argv, parsed, written, blocks, where, unsure, called, 0):
                 return "deny", reason
     return None
 

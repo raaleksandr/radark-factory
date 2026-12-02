@@ -828,3 +828,136 @@ def test_non_reviewer_redirect_into_system_temp_is_still_the_temp_rule(setup):
     found = decide(setup, shell(f"git log -1 > {setup['system']}/x.txt"))
     assert found[0] == "deny" and found[2] == "temp"
     assert decide(setup, shell(f"git log -1 > {setup['temp']}/x.txt")) is None
+
+
+# ---- read-only PowerShell cmdlets on a reviewed repository (reviewer-readonly-powershell-cmdlets, HO-20261202-7siw)
+
+def ps(review, command, cwd=None, env=None):
+    text = command  # braces of script blocks stay: no str.format
+    for key, value in (("{app}", review["app"]), ("{t}", review["temp"]), ("{qa}", review["qa"])):
+        text = text.replace(key, str(value))
+    return guard.decide({"cwd": str(cwd or review["qa"]), **shell(text, tool="PowerShell")}, env or review["env"])
+
+
+LIVE = ('$src = Get-ChildItem {app}\\node_modules\\.pnpm -Directory -Filter "typescript@*" | Select-Object -First 3; '
+        '$src.FullName; Test-Path {app}\\node_modules\\typescript')
+
+
+@pytest.mark.parametrize("where", ["app", "qa", "elsewhere"])
+@pytest.mark.parametrize("slashes", ["native", "forward"])
+def test_live_powershell_line_passes_from_any_cwd(review, tmp_path, where, slashes):
+    (review["app"] / "node_modules" / ".pnpm").mkdir(parents=True)
+    cwd = {"app": review["app"], "qa": review["qa"], "elsewhere": tmp_path}[where]
+    line = LIVE.replace("\\", "/") if slashes == "forward" else LIVE
+    assert ps(review, line, cwd=cwd) is None
+    assert ps(review, line, cwd=cwd, env=checks(review)) is None  # design P7: the same in checks mode
+
+
+@pytest.mark.parametrize("command", [
+    "Get-ChildItem {app}\\src", "gci {app}", "ls {app}", "dir {app}",
+    "Get-Content {app}\\src\\cache.py", "gc {app}\\src\\cache.py", "cat {app}\\src\\cache.py",
+    "type {app}\\src\\cache.py", "Select-String x {app}\\src\\cache.py", "sls x {app}\\src\\cache.py",
+    "Test-Path {app}\\src", "Get-Item {app}\\src", "Resolve-Path {app}\\src",
+    "Get-ChildItem {app} | Measure-Object", "Get-ChildItem {app} | Select-Object -First 1",
+    "Get-ChildItem {app} | Where-Object { $_.Length -gt 0 }", "Get-ChildItem {app} | ? { $_.Name -like '*.py' }",
+    "Get-ChildItem {app} | ForEach-Object { $_.FullName }", "Get-ChildItem {app} | % { $_.Name, $_.Length }",
+    "Get-ChildItem {app} | ForEach-Object -Process { $_.FullName }",
+    "Get-ChildItem {app} | Sort-Object Length", "Get-ChildItem {app} | Format-Table", "Get-ChildItem {app} | ft",
+    "Get-ChildItem {app} | Format-List", "Get-ChildItem {app} | Format-Wide", "Get-ChildItem {app} | Format-Custom",
+    "Get-ChildItem {app} | Out-String", "Get-ChildItem {app} | Group-Object Extension",
+    "Get-ChildItem {app} | Get-Member", "Get-Content {app}\\src\\cache.py | Format-Hex",
+    "Get-ChildItem {app} | Out-Null", "Get-ChildItem {app} | Out-Host", "Get-Item {app} | ConvertTo-Json",
+    "Get-ChildItem {app} | Where-Object { -not $_.PSIsContainer }",
+])
+@pytest.mark.parametrize("mode", ["strict", "checks"])
+def test_powershell_readers_on_the_reviewed_repo(review, command, mode):
+    env = checks(review) if mode == "checks" else review["env"]
+    assert ps(review, command, env=env) is None, command
+    assert ps(review, command.replace("\\", "/"), cwd=review["app"], env=env) is None, command
+
+
+@pytest.mark.parametrize("command", [
+    "Get-ChildItem {app} | Out-File {app}\\x", "Set-Content {app}\\x y", "Add-Content {app}\\x y",
+    "New-Item {app}\\x", "ni {app}\\x", "Remove-Item {app}\\x", "Copy-Item {t}\\x {app}\\x",
+    "Move-Item {app}\\x {t}\\x", "Rename-Item {app}\\src old", "Clear-Content {app}\\src\\cache.py",
+    "Set-Item {app}\\x y", "Invoke-Expression 'Remove-Item {app}\\x'", "Start-Process cmd {app}",
+    "New-Item -ItemType Junction -Path {t}\\l -Value {app}",
+    "New-Item -ItemType SymbolicLink -Path {t}\\l -Target {app}\\src",
+    "Get-ChildItem {app} | Format-Foo", "Get-ChildItem {app} | Tee-Object {t}\\x",
+    "Get-Content ({app}\\x; Remove-Item {app}\\x)",
+])
+@pytest.mark.parametrize("mode", ["strict", "checks"])
+def test_powershell_writers_on_the_reviewed_repo_stay_denied(review, command, mode):
+    env = checks(review) if mode == "checks" else review["env"]
+    assert ps(review, command, env=env)[0] == "deny", command
+    assert ps(review, command, cwd=review["app"], env=env)[0] == "deny", command
+
+
+def test_powershell_variables_and_value_reads(review):
+    assert ps(review, "$x = Get-ChildItem {app} | Select-Object -First 1; $x.FullName; $x | Select-Object Name") is None
+    assert ps(review, "$x = Get-ChildItem {app}; $x[0].Name; $x.Count -gt 0; 'done'; 3") is None
+    assert ps(review, "${y} = Get-Item {app}; ${y}.FullName -eq $null") is None
+    app = review["app"]
+    # the variable of a pipeline assignment is unknown afterwards: a write through it is denied
+    assert ps(review, "$f = Get-ChildItem . -Filter *.md | Select-Object -First 1; Set-Content $f x",
+              cwd=app)[0] == "deny"
+    assert ps(review, "$f = '{t}\\x.txt'; $f = Get-Item {app}; Set-Content $f x")[0] == "deny"
+    for denied in ("$x += Get-ChildItem {app}", "[int]$n = Get-ChildItem {app} | Measure-Object",
+                   "$x = Get-Item {app}; $x.Delete()", "[IO.File]::WriteAllText('{app}\\x', 'y')",
+                   "$x = Get-Item {app}; & $x", "$x = Get-Item {app}; . $x", "$x = Get-Item {app}; $x == 1",
+                   "$x = Get-Item {app}; $x.Name Remove-Item", "$x = ", "$x = Get-Item {app}; $x = $x + 1"):
+        assert ps(review, denied)[0] == "deny", denied
+    assert ro(review, shell(f"x=$(ls {app})"))[0] == "deny"  # Bash: still a command substitution (M10)
+
+
+@pytest.mark.parametrize("command", [
+    "Get-ChildItem {app} | ForEach-Object { Set-Content $_.FullName x }",
+    "Get-ChildItem {app} | Where-Object { Remove-Item $_ }",
+    "Get-ChildItem {app} | Sort-Object { Remove-Item $_.FullName }",
+    "Get-ChildItem {app} | ForEach-Object { $_.Name; Remove-Item $_ }",
+    "Get-ChildItem {app} | ForEach-Object { $_.Name | Remove-Item }",
+    "Get-ChildItem {app} | ForEach-Object { Get-Item $_ | % { Remove-Item $_ } }",
+    "Get-ChildItem {app} | ForEach-Object -Begin { Remove-Item {app}\\x } -Process { $_ }",
+    "Get-ChildItem {app} | Select-Object @{n='p'; e={ Remove-Item $_ }}",
+    "Get-ChildItem {app} | Select-Object @{n='p'; e=(Remove-Item x)}",
+    "Get-ChildItem {app} | ForEach-Object { & $_ }",
+    "Get-ChildItem {app} | ForEach-Object { cd {t}; Remove-Item x }",
+    "Get-ChildItem {app} | ForEach-Object { $_.Name ",
+    "Get-ChildItem {app} | ForEach-Object { $_.Name } }",
+])
+def test_powershell_writing_script_blocks_are_denied(review, command):
+    assert ps(review, command)[0] == "deny", command
+
+
+def test_powershell_script_block_redirects(review):
+    app = review["app"]
+    assert ps(review, "Get-ChildItem . | ForEach-Object { $_ > out.txt }", cwd=app)[0] == "deny"
+    assert ps(review, "Get-ChildItem {app} | ForEach-Object { $_.Name > {t}\\n.txt }") is None
+    assert ps(review, "Get-ChildItem {app} | Select-Object @{n='p'; e={ $_.FullName }}") is None
+    calculated = "Get-ChildItem {app} | Select-Object @{Name = 'p'; Expression = { $_.Length }; Width = 4}"
+    assert ps(review, calculated) is None
+    # a separator inside a block does not cut the line (design P2)
+    assert ps(review, "Get-ChildItem {app} | ForEach-Object { $_.Name; $_.Length } | Out-String") is None
+
+
+def test_checks_reviewer_allow_list_inside_a_script_block(review):
+    env = checks(review)
+    assert ps(review, LIVE.replace("\\", "/"), cwd=review["app"], env=env) is None
+    assert ps(review, f"Get-ChildItem {{app}} | ForEach-Object {{ {LEDGER} }}", env=env) is None
+    assert ps(review, "Get-ChildItem {app} | ForEach-Object { python tools/ledger.py }", env=env)[0] == "deny"
+    assert ps(review, f"Get-ChildItem {{app}} | ForEach-Object {{ {LEDGER} }}")[0] == "deny"  # strict
+
+
+def test_bash_braces_and_powershell_only_aliases_are_unchanged(review):
+    app = review["app"]
+    assert guard.split_line("{ ls; rm x; }", "Bash") == ["{ ls", ";", " rm x", ";", " }"]
+    assert guard.split_line("% { a; b } | c", "PowerShell") == ["% { a; b } ", "|", " c"]
+    assert guard.split_line("% { a; b | c", "PowerShell") == guard.SEPARATOR.split("% { a; b | c")
+    assert ro(review, shell(f"{{ ls {app}; rm -rf {app}/src; }}"))[0] == "deny"
+    for alias in ("fc", "%", "?", "gm", "group"):
+        assert ro(review, shell(f"ls {app} | {alias}"))[0] == "deny", alias
+    # a non-reviewer session is not judged by the readonly rule
+    env = {k: v for k, v in review["env"].items() if k != "HARNESS_READONLY"}
+    data = {"cwd": str(review["qa"]), **shell(f"Get-ChildItem {app} | Where-Object {{ Remove-Item $_ }}",
+                                              tool="PowerShell")}
+    assert guard.decide(data, env) is None

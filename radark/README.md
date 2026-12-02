@@ -856,7 +856,23 @@ repository. A target in the repository (`> out.txt` there, `> <repository>/x`), 
 variable such as `$TEMP`, `$(...)`, a backtick, a wildcard, an unknown cmdlet parameter such as `-Filter` or
 `-ErrorAction`), a redirection glued to a word (`a>b`), `tee` / `Tee-Object` and a command that is not read-only stay
 denied; input redirection, heredocs and here-strings are reading. `git branch` reads only without a name or
-in list mode (`-l/--list`, `-v`, `--contains`, `--merged`, `--points-at`, `--show-current`, ...). As a backstop the
+in list mode (`-l/--list`, `-v`, `--contains`, `--merged`, `--points-at`, `--show-current`, ...). In the PowerShell
+tool the reading cmdlets are those of Bash's readers (`Get-ChildItem` / `gci` / `ls` / `dir`, `Get-Content` / `gc` /
+`cat` / `type`, `Select-String` / `sls`, `Test-Path`, `Get-Item`, `Resolve-Path`, `Measure-Object`, `Select-Object`,
+`Where-Object` / `?`, `Sort-Object`, `Out-String`) and also `ForEach-Object` / `%` / `foreach`, `Format-Table` /
+`Format-List` / `Format-Wide` / `Format-Custom` / `Format-Hex` with their aliases, `Out-Host`, `Out-Null`,
+`Get-Member`, `Group-Object`, `ConvertTo-Json`, `ConvertFrom-Json` (an unknown `Format-*` name is not one). A statement
+that only reads a value (`$src.FullName`, `$x[0].Name`, `$_`, a quoted string, a number, joined by `-eq`, `-like`,
+`-match`, `-and`, `,`, ...) is reading, also at the head of a pipeline (`$src | Select-Object FullName`); a method
+call, a grouping `( ... )`, a type literal (`[IO.File]::...`), `&` / `.` invocation and an assignment operator inside
+it are not. `$src = <pipeline>` reads when the pipeline does; `$src` then holds an unknown value, so a later write to
+it is an unknown target and denied. A script block `{ ... }` (also after `-Process`, `-Begin`, `-End`, `-FilterScript`
+and in a calculated property `@{ n = 'x'; e = { ... } }`) is judged like a line of its own, on every command: every
+command in it must read and every redirect go into the reviewer's own places, so `Get-ChildItem <repository> |
+Where-Object { Remove-Item $_ }` is denied; a `cd` inside a block, an unbalanced brace and a hashtable with anything
+but literals and blocks are denied too. `New-Item` (also `-ItemType Junction` / `SymbolicLink` towards a reviewed
+repository), `Remove-Item`, `Move-Item`, `Rename-Item`, `Set-Item`, `Clear-Content`, `Invoke-Expression`,
+`Start-Process` stay denied. Bash is unchanged: `x=$(ls ...)` stays a denied substitution. As a backstop the
 dispatcher compares the reviewed repositories' branch heads and `git status --porcelain` before and after each reviewer
 session: a difference is a `readonly_violation`; the verdict does not count (the request is returned to the reviewer)
 and the request is escalated to the owner. The dispatcher never repairs the repository. With parallel sessions, a
