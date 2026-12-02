@@ -1,4 +1,4 @@
-"""PreToolUse guard for routine denials (fewer-owner-waits D1-D5), on Bash, PowerShell, Write and Edit.
+"""PreToolUse guard for routine denials (fewer-owner-waits D1-D5), on Bash, PowerShell, Write, Edit and NotebookEdit.
 
 It recognises three kinds of routine commands and either allows a narrow, safe form or denies with a reason that
 names the allowed way:
@@ -9,6 +9,10 @@ names the allowed way:
 - stopping processes: by ID, when every ID descends from the session's own Claude Code process, is allowed; by name
   or image, or a process outside that tree, is denied;
 - temporary files: a write to the system temporary directory is denied; the session temp directory is the place.
+
+A reviewer session (reviewer-team-kind R9: `HARNESS_READONLY` names the reviewed repositories) also gets the
+`readonly` rule: a file write outside its own folder and the session temp directory is denied, and so is a shell
+command in or naming a reviewed repository unless every part of it is a read-only command. This rule only denies.
 
 Anything else prints nothing, so the permission mode decides exactly as before. An allow is given only for a single
 simple command (no `;`, `&&`, `||`, `|`, `&`, newline, backtick, `$(`, redirection), so it covers exactly the
@@ -376,6 +380,117 @@ def session_tree(table: dict[int, dict], root: int | None = None) -> set[int]:
     return tree - chain - {root}
 
 
+# ---- read-only reviewed repositories (reviewer-team-kind R9)
+
+def readonly_reason(temp_dir: str | None) -> str:
+    where = f"`{temp_dir}`" if temp_dir else "the session temp directory"
+    return ("The reviewed repository is read-only: use git log/show/diff/blame/status and file reads; to run a check, "
+            f"`git clone <repository> {where}/<name>` and run it there. A reviewer writes only in its own folder or "
+            f"{where}.")
+
+
+EDIT_TOOLS = ("Write", "Edit", "NotebookEdit")
+RO_GIT = {"log", "show", "diff", "status", "blame", "rev-parse", "rev-list", "ls-files", "ls-tree", "cat-file", "grep",
+          "branch", "tag", "describe", "shortlog", "clone", "--version", "help", "reflog", "show-ref", "for-each-ref",
+          "merge-base", "name-rev", "whatchanged", "count-objects", "config"}
+RO_READERS = {"cat", "head", "tail", "ls", "dir", "wc", "grep", "rg", "find", "sed", "awk", "sort", "uniq", "diff",
+              "less", "more", "file", "stat", "pwd", "echo", "printf", "true", "tree", "cd", "pushd", "popd", "chdir",
+              "ho", "ho.cmd", "ho.exe", "type", "test", "[", "basename", "dirname", "realpath", "readlink", "cut",
+              "tr", "column", "nl", "jq", "md5sum", "sha256sum", "cmp", "comm", "xargs",
+              # PowerShell (case-folded)
+              "get-content", "gc", "get-childitem", "gci", "select-string", "sls", "measure-object", "measure",
+              "test-path", "resolve-path", "rvpa", "get-item", "gi", "get-location", "gl", "set-location", "sl",
+              "push-location", "pop-location", "write-output", "write-host", "select-object", "select",
+              "where-object", "where", "sort-object", "sort", "format-table", "ft", "format-list", "fl", "out-string",
+              "get-filehash", "compare-object", "split-path", "join-path", "get-itemproperty"}
+QUIET = re.compile(r"\d?>&\d|\d?>\s*(?:/dev/null|nul|\$null)(?=\s|$|;|\||&)", re.IGNORECASE)
+
+
+def readonly_roots(env: dict) -> list[str]:
+    return [r for r in (env.get("HARNESS_READONLY") or "").split(os.pathsep) if r.strip()]
+
+
+def _forms(root: str) -> list[str]:
+    return [x for x in (root, _msys(root)) if x]
+
+
+def _in_roots(path: str, roots: list[str], cwd: str) -> bool:
+    forms = {path, _resolve(path, cwd), os.path.abspath(os.path.join(cwd, path))}
+    return any(_inside(f, form) for f in forms for r in roots for form in {*_forms(r), _resolve(r, cwd)})
+
+
+def _names_root(text: str, roots: list[str]) -> bool:
+    low = _norm(text)
+    return any(re.search(r"(?:^|[\s'\"=(,:])" + re.escape(_norm(form)) + r"(?=$|[/\s'\"),;|&>:])", low)
+               for r in roots for form in _forms(r))
+
+
+def _segment_readonly(argv: list[str], cwd: str, roots: list[str]) -> bool:
+    """One command of a shell line only reads (the read-only allowlist of design R9)."""
+    name = os.path.basename(argv[0]).lower()
+    args = argv[1:]
+    if name in ("git", "git.exe"):
+        i = 0
+        while i < len(args) and args[i].startswith("-") and args[i] not in ("--version", "--help"):
+            i += 2 if args[i] in ("-C", "-c", "--git-dir", "--work-tree") else 1
+        if i >= len(args):
+            return True
+        sub, rest = args[i], args[i + 1:]
+        if sub not in RO_GIT:
+            return False
+        if sub == "branch":
+            return not any(a in ("-d", "-D", "-m", "-M", "-c", "-C", "-f", "--force", "--delete", "--move", "--copy",
+                                 "--set-upstream-to", "-u", "--unset-upstream", "--edit-description") for a in rest)
+        if sub == "tag":
+            return not rest or any(a in ("-l", "--list", "-n") or a.startswith("-n") for a in rest)
+        if sub == "config":
+            return any(a in ("--get", "--get-all", "--list", "-l", "--get-regexp") for a in rest)
+        if sub == "clone":
+            plain = [a for a in rest if not a.startswith("-")]
+            return len(plain) >= 2 and not _in_roots(plain[-1], roots, cwd)
+        return True
+    if name == "find":
+        return not any(a in ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls")
+                       for a in args)
+    if name == "sed":
+        return not any(a.startswith("-i") or a.startswith("--in-place") for a in args)
+    if name == "xargs":
+        return len(args) > 0 and _segment_readonly(args, cwd, roots)
+    return name in RO_READERS or name.removesuffix(".exe") in RO_READERS
+
+
+def readonly_rule(tool: str, tool_input: dict, cwd: str, env: dict) -> tuple[str, str] | None:
+    roots = readonly_roots(env)
+    if not roots:
+        return None
+    reason = readonly_reason(env.get("HARNESS_TEMP"))
+    if tool in EDIT_TOOLS:
+        path = tool_input.get("file_path") or tool_input.get("notebook_path")
+        if not isinstance(path, str) or not path.strip():
+            return None
+        own = [x for x in (env.get("HARNESS_REPO"), env.get("HARNESS_TEMP")) if x]
+        return None if _in_roots(path, own, cwd) else ("deny", reason)
+    command = tool_input.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return None
+    text = QUIET.sub(" ", strip_text(command))  # `2>&1`, `>/dev/null` write nothing
+    argvs = [tokens(seg.strip()) for seg in SEGMENT_SPLIT.split(text)]
+    touched = _in_roots(cwd, roots, cwd) or _names_root(text, roots) or any(
+        _in_roots(a, roots, cwd) for argv in argvs if argv for a in argv
+        if a and not a.startswith("-") and ("/" in a or "\\" in a or a.startswith(".")))
+    if not touched:
+        return None
+    if re.search(r">|\bout-file\b|\bset-content\b|\badd-content\b|\btee\b|\btee-object\b",
+                 text, re.IGNORECASE):
+        return "deny", reason
+    for argv in argvs:
+        if argv is None:
+            return "deny", reason
+        if argv and not _segment_readonly(argv, cwd, roots):
+            return "deny", reason
+    return None
+
+
 # ---- the decision
 
 def shell_rule(command: str, cwd: str, env: dict, table_fn=None, root: int | None = None) -> tuple[str, str] | None:
@@ -408,7 +523,12 @@ def decide(data: dict, env: dict, table_fn=None, root: int | None = None) -> tup
     tool = data.get("tool_name")
     tool_input = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
     cwd = data.get("cwd") or os.getcwd()
-    if tool not in SHELLS + ("Write", "Edit"):
+    if tool not in SHELLS + EDIT_TOOLS:
+        return None
+    found = readonly_rule(tool, tool_input, cwd, env)  # reviewer sessions only (reviewer-team-kind R9)
+    if found:
+        return found[0], found[1], "readonly"
+    if tool == "NotebookEdit":
         return None
     found = temp_rule(tool, tool_input, cwd, env)
     if found:
@@ -434,7 +554,8 @@ def main() -> None:
     tool_input = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
     ids = {"tool_use_id": data["tool_use_id"]} if data.get("tool_use_id") else {}  # matched to denials (D2)
     hc.write_marker(e, "guard", decision=decision, rule=rule, tool=data.get("tool_name"), **ids,
-                    input=str(tool_input.get("command") or tool_input.get("file_path") or "")[:200], reason=reason)
+                    input=str(tool_input.get("command") or tool_input.get("file_path")
+                                                       or tool_input.get("notebook_path") or "")[:200], reason=reason)
     hc.emit(hc.pre_tool_decision(decision, reason))
 
 

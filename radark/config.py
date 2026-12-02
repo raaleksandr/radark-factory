@@ -22,7 +22,8 @@ DEFAULT_KEYWORDS = ["push", "deploy", "payment", "delete", "secret", "production
                     # agents often ask in Russian; word stems, matched at a word start (design E9)
                     "пуш", "запуш", "депло", "задепло", "выкат", "развертыв", "развернуть", "оплат", "платеж",
                     "заплат", "удал", "секрет", "парол", "продакш", "боев"]
-KINDS = ("technical", "product")
+KINDS = ("technical", "product", "reviewer")
+DEFAULT_REVIEW_ROUNDS = 3  # rejected verdicts per task before the owner is asked (reviewer-team-kind R1)
 CONFIG_NAME, LEGACY_CONFIG_NAME = "radark.toml", "harness.toml"  # radark-config-names D1
 RUN_DIR_NAME, LEGACY_RUN_DIR_NAME = ".radark", ".harness"  # radark-config-names D2
 LEGACY_CONFIG_NOTE = (f"Legacy name: {LEGACY_CONFIG_NAME} was used because there is no {CONFIG_NAME}; "
@@ -42,6 +43,8 @@ class Team:
     repo: Path
     kind: str
     profile: str = workflow.DEFAULT_PROFILE  # the team's workflow profile (workflow-profiles D1)
+    reviews: list[str] = field(default_factory=list)  # a reviewer: the technical teams it reviews (reviewer R1)
+    review_rounds: int = DEFAULT_REVIEW_ROUNDS
 
 
 @dataclass
@@ -104,6 +107,22 @@ class Config:
 
     def team_ids(self) -> list[str]:
         return [t.id for t in self.teams]
+
+    def reviewer_of(self, team_id: str) -> Team | None:
+        """The reviewer team whose `reviews` lists `team_id`, or None (reviewer-team-kind R1)."""
+        return next((t for t in self.teams if t.kind == "reviewer" and team_id in t.reviews), None)
+
+    def review_map(self) -> dict[str, str]:
+        """Reviewed technical team -> its reviewer team; empty without a reviewer (reviewer-team-kind R11)."""
+        return {w: t.id for t in self.teams if t.kind == "reviewer" for w in t.reviews}
+
+    def readonly_repos(self, team_id: str) -> list[Path]:
+        """The repositories a reviewer session may only read: those of the teams it reviews (reviewer R9)."""
+        try:
+            team = self.team(team_id)
+        except KeyError:
+            return []
+        return [self.team(w).repo for w in team.reviews if w in self.team_ids()] if team.kind == "reviewer" else []
 
     def profile_of(self, team_id: str) -> workflow.Profile:
         """The workflow profile of a configured team; `openspec` for a team not configured."""
@@ -229,7 +248,9 @@ def load(path: str | Path, legacy_note: str | None = None) -> Config:
         profile = t.get("profile")
         if profile is not None and (not isinstance(profile, str) or not profile):
             raise ConfigError(f"team '{tid}': profile must be a workflow profile name, not {profile!r}")
-        teams.append(Team(tid, repo, kind, profile or ""))
+        teams.append(Team(tid, repo, kind, profile or "", *_review_keys(t, tid, kind)))
+
+    _check_reviews(teams)
 
     launch = data.get("launch", {})
     answers = data.get("answers", {})
@@ -318,6 +339,50 @@ def load(path: str | Path, legacy_note: str | None = None) -> Config:
     return cfg
 
 
+def _review_keys(t: dict, tid: str, kind: str) -> tuple[list[str], int]:
+    """`reviews` and `review_rounds` of a `[[teams]]` entry; only a reviewer may have them (reviewer-team-kind R1)."""
+    for key in ("reviews", "review_rounds"):
+        if key in t and kind != "reviewer":
+            raise ConfigError(f"team '{tid}': {key} is a setting of a reviewer team (kind = \"reviewer\"), "
+                              f"not of a {kind} team")
+    reviews = t.get("reviews", [])
+    if not isinstance(reviews, list) or not all(isinstance(r, str) and r for r in reviews):
+        raise ConfigError(f"team '{tid}': reviews must be a list of team ids, not {reviews!r}")
+    rounds = t.get("review_rounds", DEFAULT_REVIEW_ROUNDS)
+    if isinstance(rounds, bool) or not isinstance(rounds, int) or rounds < 1:
+        raise ConfigError(f"team '{tid}': review_rounds must be an integer of 1 or more, not {rounds!r}")
+    return list(dict.fromkeys(reviews)), rounds
+
+
+def _check_reviews(teams: list[Team]) -> None:
+    """Every reviewed team is a configured technical team with one reviewer (reviewer-team-kind R1)."""
+    kinds = {t.id: t.kind for t in teams}
+    by: dict[str, str] = {}
+    for t in teams:
+        for w in t.reviews:
+            if w not in kinds:
+                raise ConfigError(f"team '{t.id}': reviews '{w}', which is not configured in [[teams]]")
+            if kinds[w] != "technical":
+                raise ConfigError(f"team '{t.id}': reviews '{w}', which is a {kinds[w]} team; a reviewer reviews "
+                                  "technical teams only")
+            if w in by:
+                raise ConfigError(f"team '{w}' is reviewed by two reviewers ('{by[w]}' and '{t.id}'); one reviewer "
+                                  "per technical team")
+            by[w] = t.id
+
+
+def review_notes(cfg: Config) -> list[str]:
+    """Notes of `check` that are not errors: a reviewer that reviews no team (reviewer-team-kind R10)."""
+    return [f"Note: reviewer team '{t.id}' reviews no team (reviews is empty); it only handles handovers addressed "
+            "to it" for t in cfg.teams if t.kind == "reviewer" and not t.reviews]
+
+
+def review_lines(cfg: Config) -> list[str]:
+    """`Review: app -> qa (up to 3 rounds)` per reviewed team, for the start summary and dry-run (R10)."""
+    return [f"Review: {w} -> {t.id} (up to {t.review_rounds} round{'' if t.review_rounds == 1 else 's'})"
+            for t in cfg.teams if t.kind == "reviewer" for w in t.reviews]
+
+
 def _workflow(cfg: Config, section, base: Path) -> None:
     """`[workflow]` and the per-team `profile`: resolve every team's profile and load each one used, so a broken
     profile fails at start with exit 2 (workflow-profiles D1)."""
@@ -395,7 +460,9 @@ def summary(cfg: Config, version: str, ho: str | None = None, login: str | None 
     login state, appended to the Claude Code line after `; ` (claude-login-state D3)."""
     lines = [*cfg.notes, f"Hub: {cfg.hub}", "Teams (in priority order):"]
     for t in cfg.teams:
-        lines.append(f"  {t.id:<22} {t.kind:<9} {t.profile:<9} {t.repo}")
+        lines.append(f"  {t.id:<22} {t.kind:<9} {t.profile:<9} {t.repo}"
+                     + (f"  (reviews {', '.join(t.reviews)})" if t.kind == "reviewer" and t.reviews else ""))
+    lines += review_lines(cfg)
     if cfg.triage:
         lines.append(f"Triage: questions of {', '.join(cfg.triage.teams)} -> {cfg.triage.team}")
     custom = [n for n in dict.fromkeys(t.profile for t in cfg.teams) if n not in workflow.BUILTINS]

@@ -218,11 +218,105 @@ def phase_prompt(c: Candidate, goal: str | None = None, denials: list[dict] | No
             )
         if time_limits:
             body += "\n\n" + time_limit_note(time_limits)
+        if c.review_verdicts:  # reviewer-team-kind R6: the sender sees the verdict before deciding
+            body += "\n\n" + independent_review_block(c.review_verdicts)
     if c.phase in ("propose", "apply", "act"):  # core-owned (decision-request D7)
         body += "\n\n" + decision_note(c.handover)
     if c.phase in ("apply", "act"):  # core-owned (delegated-work-holds-item D6)
         body += "\n\n" + delegate_note(c.handover)
     return _with_rule(head + body, goal, no_goal, p.render("standing-rule", values))
+
+
+# ---- the reviewer team (reviewer-team-kind R2, R8)
+
+READONLY_RULES = (
+    "The reviewed repository is read-only for you: read it with read-only commands only (git log/show/diff/blame/"
+    "status, file reads). To run a check your instructions allow, `git clone` the repository into the session temp "
+    "directory or your own folder and run it there. Never commit, edit, reset, check out or delete anything in the "
+    "reviewed repository; write only in your own folder or the session temp directory. The dispatcher compares the "
+    "repository before and after your session: any change voids your verdict and is escalated to the owner."
+)
+
+
+VERDICT_FORMAT_REMINDER = (
+    "Your answer has no verdict line. Answer again with `ho respond <this handover> --body-file <file>`: the first "
+    "line is exactly `Verdict: accepted` or `Verdict: rejected`, then your reasons. A second answer without a verdict "
+    "line is escalated to the owner."
+)
+
+
+def review_return_body(reviewer: str, rnd: int, reasons: str) -> str:
+    """The return of a task for a rejected verdict, made by the dispatcher in the sender's name (R5)."""
+    return (f"Returned for reviewer {reviewer}'s rejected verdict (round {rnd}); this return was made by the dispatcher "
+            "for the reviewer. Fix what the reviewer names, then report the task done again: the reviewer reviews it "
+            "again." + (f"\n\n{reasons}" if reasons else ""))
+
+
+def independent_review_block(verdicts: str) -> str:
+    """The sender's review prompt: every verdict of the task's independent review, quoted (R6)."""
+    return ("Independent review: a reviewer team checked this work read-only before your review. Its verdicts:\n\n"
+            + verdicts + "\n\nTake them into account; the final decision (close or return) is yours.")
+
+
+def review_request_title(title: str) -> str:
+    return f"Review: {title}" if title else "Review"
+
+
+def review_request_body(*, task: str, title: str, team: str, repo: str, rnd: int, rng: dict | None,
+                        previous: dict | None, instructions: list[str]) -> str:
+    """The body of a review request (R2, R4): the task, the repository and commit range, the rules the work had to
+    follow, and the verdict format. `rng`: {from, to} (either may be None); `previous`: the previous round's
+    {range: {from, to}, reasons}."""
+    def range_text(r: dict | None) -> str:
+        if r and r.get("from") and r.get("to"):
+            return f"`{r['from']}..{r['to']}`"
+        if r and r.get("to"):
+            return f"the last commits up to `{r['to']}` (find the change by the handover ID {task})"
+        return f"the last commits of the current branch (find the change by the handover ID {task})"
+    lines = [
+        f"Independent review of task {task} (\"{title}\"), round {rnd}.",
+        "",
+        f"Team `{team}` reported the task done. Review its work read-only and answer with a verdict.",
+        "",
+        f"- Task: {task} (`ho show {task}` for the request and the team's result)",
+        f"- Repository: {repo}",
+        f"- Commits: {range_text(rng)}",
+    ]
+    if rnd > 1 and previous:
+        prev_to = (previous.get("range") or {}).get("to")
+        if prev_to and rng and rng.get("to"):
+            lines.append(f"- Since the previous round: `{prev_to}..{rng['to']}`")
+    lines.append("- Rules the work had to follow: " + (", ".join(instructions) if instructions
+                                                     else "the repository's own instructions"))
+    if rnd > 1 and previous and previous.get("reasons"):
+        lines += ["", "The previous round was rejected with these reasons; check that they are fixed:", "",
+                  _quote(previous["reasons"])]
+    lines += ["", "Answer with `ho respond <this handover> --body-file <file>`; the first line is "
+              "`Verdict: accepted` or `Verdict: rejected`, then your reasons (for a rejection: what must change)."]
+    return "\n".join(lines)
+
+
+def verdict_prompt(c: Candidate, *, task: str | None, repo: str | None, goal: str | None = None,
+                   profile: Profile | None = None) -> str:
+    """The reviewer's session on a review request (R8); core-owned, no profile template."""
+    p = _profile(profile)
+    task_text = f"task {task}" if task else "the task the request references"
+    body = (
+        f"Handover {c.handover} (\"{c.title}\"). Phase: verdict (independent review).\n\n"
+        + _HUB + f"Before the first handover in this session, read `$HO_HUB/AGENTS.md`. Read the review request with "
+        f"`ho show {c.handover} --json`: it names {task_text}, the repository"
+        + (f" ({repo})" if repo else "") + ", the commit range and the rules the work had to follow. Check the work "
+        "against the task and those rules: does it do what the task asks, do the tests really test it (not weakened "
+        "or rewritten to pass), is anything skipped or left out?\n\n"
+        + READONLY_RULES + "\n\n"
+        f"Do not act on the task's handover{f' {task}' if task else ''} (no ack, done, comment or return there): the "
+        "dispatcher posts your verdict on it. Answer only the review request: write your answer to a file in the "
+        f"session temp directory and run `ho respond {c.handover} --body-file <file>`. The first line of the answer "
+        "is exactly `Verdict: accepted` or `Verdict: rejected`; the following lines are your reasons (for a "
+        "rejection, what must change). If you cannot decide without the technical team, ask with "
+        f"`ho comment {c.handover} -m \"Decision needed: <question>\"` and end the session."
+    )
+    return _with_rule(body, goal, None, p.render("standing-rule", template_values(c, p)))
 
 
 def decision_prompt(c: Candidate, goal: str | None = None, no_goal: str | None = None,

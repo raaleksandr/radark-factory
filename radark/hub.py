@@ -1,6 +1,7 @@
-"""Wrapper around the `ho` CLI. The dispatcher's only hub writes are escalation handovers to the owner (`new`,
-`close` of those) and `sync`; team handovers are never changed. The owner cockpit answers as the owner team
-(`act`, owner-cockpit D5)."""
+"""Wrapper around the `ho` CLI. The dispatcher's hub writes are escalation handovers to the owner (`new`, `close` of
+those), `sync` and, with a reviewer team, the review cycle (reviewer-team-kind R2-R5: a review request `new`, the
+verdict `comment`, `close` of the answered request, `return`); other team handovers are never changed. The owner cockpit
+answers as the owner team (`act`, owner-cockpit D5)."""
 from __future__ import annotations
 
 import json
@@ -245,6 +246,14 @@ class Hub:
 
     def close(self, handover_id: str, team: str, message: str, force: bool = False) -> dict:
         return self._run(["close", handover_id, "-m", message] + (["--force"] if force else []), team=team)
+
+    def comment(self, handover_id: str, team: str, body: str) -> dict:
+        """`ho comment <ID> --body -` as `team` (reviewer-team-kind R3: the verdict on the task)."""
+        return self._run(["comment", handover_id, "--body", "-"], team=team, stdin=body)
+
+    def return_part(self, handover_id: str, to: str, team: str, body: str) -> dict:
+        """`ho return <ID> --to <team> --body -` as the sender `team` (reviewer-team-kind R3, R5)."""
+        return self._run(["return", handover_id, "--to", to, "--body", "-"], team=team, stdin=body)
 
     # ---- the owner cockpit (owner-cockpit D4, D5): reads and answers as the owner team
 

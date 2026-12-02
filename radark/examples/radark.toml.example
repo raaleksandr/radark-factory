@@ -31,6 +31,13 @@ id = "backend"
 repo = 'D:\work\backend'
 kind = "technical"
 
+# [[teams]]                    # optional: an independent read-only review of every finished task (radark/README.md,
+# id = "qa"                    # "Reviewer team"); the product team reviews only after its verdict
+# repo = 'D:\work\qa'          # the reviewer's own folder with its own CLAUDE.md
+# kind = "reviewer"
+# reviews = ["app"]            # the technical teams it reviews (read-only)
+# review_rounds = 3            # rejected verdicts per task before the owner is asked
+
 # [workflow]                   # the work process (radark/README.md, "Workflow profiles")
 # profile = "openspec"         # default for every team; built-in: openspec (OpenSpec changes), plain (one work
 #                              # session per handover: do, test, commit, ho done; no propose / archive)

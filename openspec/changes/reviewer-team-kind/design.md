@@ -212,3 +212,23 @@ applies to recipients that have a configured reviewer).
 ## Open Questions
 
 None blocking; assumptions are recorded above (R5 automatic return, R2 auto-close tasks, R9 OS sandbox out of scope).
+
+## Implementation notes (apply)
+
+Decisions taken during apply, within the design:
+
+- **Gate from the hub.** `select.review_gates` reads the verdict comments the dispatcher posted on the task (first line
+  `Reviewer <V> verdict (round <n>, <request>): accepted|rejected`) and the worker's `ho list --from` items; no extra
+  `ho show` per loop. A verdict counts when it is newer than the worker's latest `done`.
+- **Closed tasks.** A task whose author already closed it is reviewed only when it was auto-closed at the `done` and has
+  no review yet; a task closed by its author after a review gets no new request.
+- **Read-only violation.** Besides the escalation, an answered request is returned to the reviewer
+  (`ho return <request> --to <V>`), so the void verdict is visible on the hub and the reviewer answers again after the
+  owner's answer.
+- **NotebookEdit matcher** is registered only when a reviewer team is configured, so the session settings of a
+  pipeline without a reviewer stay byte-for-byte the same (R11).
+- **Guard allowlist** (R9) also allows `ho` (hub, not the repository), `cd`/`pushd`, `git config --get/--list`, `git
+  reflog/show-ref/for-each-ref/merge-base` and common read-only text tools; `2>&1` and redirection to the null device
+  are not output redirection.
+- **`check` command** added (it did not exist): configuration only, exit 2 on a problem.
+- **Fake `ho`**: `new` now records `recipients` (`{to: pending}`) like the real `ho`; `return` was added.

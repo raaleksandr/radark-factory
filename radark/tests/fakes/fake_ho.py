@@ -16,8 +16,10 @@ as is (not JSON).
 `list --to <team>` (owner cockpit) answers "list:to:<team>" when present, else every "show:*" entry whose `to` has
 the team, with `my_state` from its `recipients` (default "pending"); without `--status all` closed ones are left out.
 `list` without `--to` / `--from` (cockpit history) answers "list:all" when present, else every "show:*" entry.
-`ack` / `done` are writes like `respond`. A handover with `recipients` (cockpit tests) also gets the acting team's
-new state, status "resolved" when every recipient has finished, and new `allowed_actions`.
+`ack` / `done` are writes like `respond`; `return --to <team>` (reviewer-team-kind) sets the target's state
+`returned`, puts the item back in its `action_required` and drops it from the sender's `to_review`. `new` records
+`recipients` ({to: "pending"}). A handover with `recipients` (cockpit tests) also gets the acting team's new state,
+status "resolved" when every recipient has finished, and new `allowed_actions`.
 Every call (and a stdin body) is appended to FAKE_HO_DATA + ".calls"."""
 import datetime as dt
 import json
@@ -115,7 +117,7 @@ if cmd == "new":
     to = opt("--to")
     h = {"id": hid, "title": opt("--title"), "from": team, "to": [to], "expects": opt("--expects"),
          "status": "open", "tags": opt("--tag", True), "refs": opt("--ref", True),
-         "auto_close": "--auto-close" in args, "created": at, "last_activity": at,
+         "auto_close": "--auto-close" in args, "created": at, "last_activity": at, "recipients": {to: "pending"},
          "body": stdin if stdin is not None else (opt("-m") or ""), "events": []}
     data[f"show:{hid}"] = h
     inbox = data.setdefault(f"inbox:{to}", {"action_required": [], "to_review": []})
@@ -129,6 +131,24 @@ if cmd == "comment":  # an event of the acting team; no state or inbox changes
     h, at = data[key], now()
     h["events"].append({"at": at, "team": team, "action": "comment", "body": (opt("-m") or stdin or "") + "\n"})
     h["last_activity"] = at
+    save_and_print(summary(h))
+if cmd == "return":  # reviewer-team-kind task 2.3: the sender returns a recipient's part
+    key, target = f"show:{args[1]}", opt("--to")
+    if key not in data:
+        fail({"exit": 2, "error": {"code": "handover_not_found", "message": "not found"}})
+    h, at = data[key], now()
+    h["events"].append({"at": at, "team": team, "action": "return", "target": target,
+                        "body": (opt("-m") or stdin or "") + "\n"})
+    h["status"], h["last_activity"] = "open", at
+    h.setdefault("recipients", {})[target] = "returned"
+    inbox = data.setdefault(f"inbox:{target}", {"action_required": [], "to_review": []})
+    inbox["action_required"] = [i for i in inbox.get("action_required", []) if i["id"] != h["id"]] + [
+        {**summary(h), "my_state": "returned"}]
+    sender_inbox = data.get(f"inbox:{h.get('from')}", {})
+    sender_inbox["to_review"] = [i for i in sender_inbox.get("to_review", []) if i["id"] != h["id"]]
+    for item in data.get(f"list:{h.get('from')}", {}).get("items", []):
+        if item["id"] == h["id"]:
+            item.update(summary(h))
     save_and_print(summary(h))
 FINAL = {"respond": "answered", "decline": "declined", "done": "done"}
 if cmd in ("respond", "decline", "close", "ack", "done"):

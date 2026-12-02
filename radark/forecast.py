@@ -59,19 +59,28 @@ def simulate(teams: list[tuple[str, str]], inboxes: dict[str, dict], shows: dict
              records: dict[str, dict], held: dict[str, list] | None, steps: int, now: str, *,
              goal: bool = False, idle_ask: bool = False, product: str | None = None,
              skip: set[str] = frozenset(), phases: dict[str, tuple[str, ...]] | None = None,
-             paused: dict[str, str] | None = None, goal_work: set[str] = frozenset()) -> Forecast:
+             paused: dict[str, str] | None = None, goal_work: set[str] = frozenset(),
+             reviews: dict[str, str] | None = None, gates: dict[str, list] | None = None) -> Forecast:
     """The next `steps` steps of a run on this snapshot; `skip`: items the next loop would escalate (as in dry-run);
     `phases`: team -> its workflow profile's work phases (workflow-profiles D6); `paused`: handover ID -> reason for
     the items a goal run gives no session, listed apart instead of as steps, and `goal_work`: the goal run's goal work,
-    picked first (goal-run-keeps-paused-work-paused D5, D6). The inputs are not changed."""
+    picked first (goal-run-keeps-paused-work-paused D5, D6); `reviews`: reviewed team -> reviewer team and `gates`:
+    the tasks waiting for a reviewer's verdict now (reviewer-team-kind R10). The inputs are not changed."""
     inboxes, shows, records = copy.deepcopy(inboxes), copy.deepcopy(shows), copy.deepcopy(records)
     held = copy.deepcopy(held or {})
+    reviews, gates = dict(reviews or {}), copy.deepcopy(gates or {})
     t = start_time(now, inboxes, shows)
     out = Forecast()
     kinds = dict(teams)
+    for hid, entries in gates.items():  # a request the next loop sends first (R2)
+        for e in entries:
+            if e.get("state") == "missing":
+                e.update(state="requested", request=review_request(inboxes, shows, hid, e["team"], e["reviewer"],
+                                                                   ts(t)))
     while len(out.steps) < steps:
         left_out: list[sel.Candidate] = []
-        found = sel.candidates(teams, inboxes, shows, records, held, phases, skip=paused, skipped=left_out)
+        found = sel.candidates(teams, inboxes, shows, records, held, phases, skip=paused, skipped=left_out,
+                               reviews=reviews, gates=gates)
         for c in found:
             c.goal_work = c.handover in goal_work
         for c in left_out:
@@ -89,16 +98,40 @@ def simulate(teams: list[tuple[str, str]], inboxes: dict[str, dict], shows: dict
             break
         cand = cands[0]
         title = cand.title or shows.get(cand.handover, {}).get("title", "")
-        outcome = apply_outcome(cand, kinds, inboxes, shows, records, held, ts(t), out.notes)
+        outcome = apply_outcome(cand, kinds, inboxes, shows, records, held, ts(t), out.notes, reviews, gates)
         out.steps.append(Step(cand.team, cand.phase, cand.handover, title, outcome, resume=bool(cand.timeout_resume)))
         t += dt.timedelta(seconds=1)
     return out
 
 
+def review_request(inboxes: dict, shows: dict, task: str, worker: str, reviewer: str, at: str) -> str:
+    """A predicted review request from `worker` to `reviewer` for `task` (reviewer-team-kind R10); returns its ID."""
+    rid = f"{task}/review"
+    title = "Review: " + (shows.get(task, {}).get("title") or "")
+    h = {"id": rid, "title": title, "from": worker, "to": [reviewer], "expects": "response", "status": "open",
+         "tags": [sel.REVIEW_TAG], "refs": [task], "created": at, "last_activity": at, "events": []}
+    shows[rid] = h
+    inboxes.setdefault(reviewer, {}).setdefault("action_required", []).append(
+        {k: v for k, v in h.items() if k != "events"} | {"my_state": "pending"})
+    return rid
+
+
 def apply_outcome(cand: sel.Candidate, kinds: dict[str, str], inboxes: dict, shows: dict, records: dict,
-                  held: dict, at: str, notes: list[str]) -> str:
+                  held: dict, at: str, notes: list[str], reviews: dict[str, str] | None = None,
+                  gates: dict[str, list] | None = None) -> str:
     """Edit the copies as after a successful session of `cand` at time `at` (design D3); returns the outcome text."""
     hid, team = cand.handover, cand.team
+    reviews = reviews if reviews is not None else {}
+    gates = gates if gates is not None else {}
+    if cand.phase == "verdict":  # the reviewer accepts (as predictions assume a review accepts, reviewer R10)
+        show = shows.setdefault(hid, {"id": hid, "title": cand.title, "status": "closed", "events": []})
+        drop(inboxes, team, "action_required", hid)
+        show["status"] = "closed"
+        refs = [r for r in show.get("refs") or [] if r in gates]
+        for task in refs:
+            gates.pop(task, None)
+        sender = shows.get(refs[0], {}).get("from") if refs else None
+        return f"accepted; {sender} reviews" if sender in kinds else "accepted"
     show = shows.setdefault(hid, {"id": hid, "title": cand.title, "status": "open", "events": []})
     rec = records.get(hid)
     if cand.timeout_resume and rec:  # the cut session finishes its phase (design D3)
@@ -144,11 +177,17 @@ def apply_outcome(cand: sel.Candidate, kinds: dict[str, str], inboxes: dict, sho
         event(show, at, sender, "close")
         show["status"] = "closed"
         return "finished and auto-closed"
+    reviewer = reviews.get(team) if kinds.get(team) == "technical" and action == "done" else None
+    if reviewer:  # the dispatcher sends a review request; the sender reviews after the verdict (reviewer R10)
+        rid = review_request(inboxes, shows, hid, team, reviewer, at)
+        gates[hid] = [{"team": team, "reviewer": reviewer, "state": "requested", "request": rid}]
     if sender in kinds:
         inboxes.setdefault(sender, {}).setdefault("to_review", []).append(
             {"id": hid, "title": show.get("title") or cand.title, "from": sender, "expects": cand.expects,
              "last_activity": at})
-        return f"finished; {sender} reviews"
+        return f"finished; {reviewer} reviews (verdict)" if reviewer else f"finished; {sender} reviews"
+    if reviewer:
+        return f"finished; {reviewer} reviews (verdict)"
     notes.append(f"{hid} waits for {sender or 'its author'} (not a configured team): no review step")
     return f"finished; waits for {sender or 'its author'}"
 

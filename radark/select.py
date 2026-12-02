@@ -13,6 +13,12 @@ WRAPPED_REASON = "wrapped up by the owner, not goal work"
 # line of a `ho comment` starts with this marker, after spaces and Markdown list, quote or emphasis marks, any case
 DECISION_LINE = re.compile(r"^[\s*_>-]*decision needed:", re.IGNORECASE)
 DECISION_REASON = "sender asked for a decision"
+# reviewer-team-kind R2, R3: the review request's tag, the reviewer's verdict line (first non-empty line of its
+# answer, after Markdown marks, any case) and the verdict comment the dispatcher posts on the task
+REVIEW_TAG = "review"
+VERDICT_LINE = re.compile(r"^[\s*_>-]*verdict[*_]*\s*:[\s*_]*(accepted|rejected)\b", re.IGNORECASE)
+VERDICT_COMMENT = re.compile(r"^Reviewer (\S+) verdict \(round (\d+), ([^)\s]+)\): (accepted|rejected)\b")
+GATE_REASON = "waits for the reviewer's verdict"
 
 
 def handover_ids(text: str) -> list[str]:
@@ -46,6 +52,7 @@ class Candidate:
     expects: str | None = None
     resume_session: str | None = None
     timeout_resume: dict | None = None  # the record's resume_after_timeout this candidate uses (design T4)
+    review_verdicts: str | None = None  # a review candidate: the reviewer's verdicts, quoted (reviewer R6)
     goal_work: bool = False  # in a goal run: the item is goal work, picked before other work (paused-work D5)
     decision_request: str | None = None  # a decision candidate: the open requests, quoted (decision-request D3)
     askers: tuple[str, ...] = ()  # a decision candidate: the recipient teams that asked, in team order
@@ -233,7 +240,9 @@ FULL_PHASES = ("propose", "apply", "archive")  # the `openspec` profile's work p
 
 def work_phase(kind: str, item: dict, rec: dict | None, phases: tuple[str, ...] = FULL_PHASES) -> str:
     """`phases`: the work phases of the team's workflow profile; without propose a new handover goes straight to
-    apply (workflow-profiles D6)."""
+    apply (workflow-profiles D6). A reviewer team: `verdict` for a review request, else `act` (reviewer R7)."""
+    if kind == "reviewer":
+        return "verdict" if REVIEW_TAG in (item.get("tags") or []) and item.get("refs") else "act"
     if kind == "product":
         return "act"
     if "propose" not in phases:
@@ -242,10 +251,130 @@ def work_phase(kind: str, item: dict, rec: dict | None, phases: tuple[str, ...] 
     return "apply" if started or item.get("my_state") == "returned" else "propose"
 
 
+# ---- the reviewer (reviewer-team-kind R2-R7)
+
+def parse_verdict(body: str | None) -> str | None:
+    """`accepted` / `rejected` from the first non-empty line of a reviewer's answer, else None (R3)."""
+    lines = [line for line in (body or "").splitlines() if line.strip()]
+    m = VERDICT_LINE.match(lines[0]) if lines else None
+    return m.group(1).lower() if m else None
+
+
+def verdict_reasons(body: str | None) -> str:
+    """The reviewer's answer without its verdict line."""
+    lines = (body or "").strip().splitlines()
+    return "\n".join(lines[1:]).strip() if lines else ""
+
+
+def verdict_comment(reviewer: str, rnd: int, request: str, verdict: str, reasons: str) -> str:
+    """The comment the dispatcher posts on the task as the worker team; its first line is read back by `verdicts`."""
+    return f"Reviewer {reviewer} verdict (round {rnd}, {request}): {verdict}" + (f"\n\n{reasons}" if reasons else "")
+
+
+def latest_done(show: dict, team: str) -> str | None:
+    times = [e.get("at", "") for e in show.get("events", []) if e.get("team") == team and e.get("action") == "done"]
+    return max(times) if times else None
+
+
+def verdicts(show: dict, team: str) -> list[dict]:
+    """The verdict comments posted on the task as `team`, oldest first: {at, reviewer, round, request, verdict,
+    reasons}."""
+    out = []
+    for e in show.get("events", []):
+        if e.get("team") != team or e.get("action") != "comment":
+            continue
+        m = VERDICT_COMMENT.match((e.get("body") or "").strip())
+        if m:
+            out.append({"at": e.get("at", ""), "reviewer": m.group(1), "round": int(m.group(2)),
+                        "request": m.group(3), "verdict": m.group(4),
+                        "reasons": verdict_reasons(e.get("body"))})
+    return sorted(out, key=lambda v: v["at"])
+
+
+def review_requests(sent: list[dict], task: str, reviewer: str | None = None) -> list[dict]:
+    """The review requests a worker sent for `task` (tag `review`, `--ref <task>`), oldest first."""
+    found = [h for h in sent or [] if REVIEW_TAG in (h.get("tags") or []) and task in (h.get("refs") or [])
+             and (reviewer is None or reviewer in (h.get("to") or []))]
+    return sorted(found, key=lambda h: h.get("created", ""))
+
+
+def is_review_request(h: dict, records: dict[str, dict]) -> bool:
+    """A handover tagged `review` that references a task whose record's team is its sender (R7)."""
+    return REVIEW_TAG in (h.get("tags") or []) and any(
+        (records.get(ref) or {}).get("team") == h.get("from") for ref in h.get("refs") or [])
+
+
+def review_state(show: dict, worker: str, reviewer: str, sent: list[dict], records: dict[str, dict]) -> dict | None:
+    """None when the worker's latest `done` on the task has an `accepted` verdict (or the worker has no `done`),
+    else {team, reviewer, state, request}: `missing` (no request yet), `requested`, `answered` (verdict not yet
+    processed), `rejected`, `escalated` (R6)."""
+    t = latest_done(show, worker)
+    if not t:
+        return None
+    entry = {"team": worker, "reviewer": reviewer, "request": None}
+    newer = [v for v in verdicts(show, worker) if v["at"] > t and v["reviewer"] == reviewer]
+    if newer:
+        if newer[-1]["verdict"] == "accepted":
+            return None
+        return {**entry, "state": "rejected", "request": newer[-1]["request"]}
+    reqs = [h for h in review_requests(sent, show.get("id") or "", reviewer) if h.get("created", "") > t]
+    if not reqs:
+        return {**entry, "state": "missing"}
+    h = reqs[-1]
+    rec, part = records.get(h["id"]), (h.get("recipients") or {}).get(reviewer, "pending")
+    if _blocked(rec) or part == "declined":
+        state = "escalated"
+    elif part == "answered" or h.get("status") == "closed":
+        state = "answered"
+    else:
+        state = "requested"
+    return {**entry, "state": state, "request": h["id"]}
+
+
+def review_gates(teams: list[tuple[str, str]], reviews: dict[str, str], inboxes: dict[str, dict],
+                 shows: dict[str, dict], sent: dict[str, list[dict]], records: dict[str, dict]) -> dict[str, list[dict]]:
+    """Tasks in a sender's `to_review` whose review is not open yet (R6): task -> [entries of `review_state`], one
+    per reviewed recipient whose record is the item's; empty without a reviewer (R11)."""
+    gates: dict[str, list[dict]] = {}
+    if not reviews:
+        return gates
+    for tid, _ in teams:
+        for item in inboxes.get(tid, {}).get("to_review", []):
+            hid = item["id"]
+            show, rec = shows.get(hid), records.get(hid)
+            if show is None or not rec or rec.get("team") not in reviews:
+                continue
+            worker = rec["team"]
+            if worker not in (show.get("to") or [worker]):
+                continue
+            entry = review_state({**show, "id": hid}, worker, reviews[worker], sent.get(worker) or [], records)
+            if entry:
+                gates.setdefault(hid, []).append(entry)
+    return gates
+
+
+def gate_text(entries: list[dict]) -> str:
+    """`waits for the reviewer's verdict (qa, HO-..., requested)`."""
+    return GATE_REASON + " (" + "; ".join(
+        ", ".join(x for x in (e["reviewer"], e.get("request"), e["state"]) if x) for e in entries) + ")"
+
+
+def quoted_verdicts(show: dict, workers: list[str]) -> str | None:
+    """Every verdict on the task for the sender's review prompt (R6): reviewer, round, reasons as a quote."""
+    found = [v for w in workers for v in verdicts(show, w)]
+    if not found:
+        return None
+    return "\n\n".join(
+        f"Reviewer {v['reviewer']}, round {v['round']} ({v['request']}): {v['verdict']}"
+        + ("\n" + "\n".join("> " + line for line in v["reasons"].splitlines()) if v["reasons"] else "")
+        for v in sorted(found, key=lambda v: v["at"]))
+
+
 def candidates(teams: list[tuple[str, str]], inboxes: dict[str, dict], shows: dict[str, dict],
                records: dict[str, dict], held: dict[str, list] | None = None,
                phases: dict[str, tuple[str, ...]] | None = None, skip=None,
-               skipped: list[Candidate] | None = None) -> list[Candidate]:
+               skipped: list[Candidate] | None = None, reviews: dict[str, str] | None = None,
+               gates: dict[str, list] | None = None) -> list[Candidate]:
     """teams: (id, kind) in configuration order; inboxes: team -> `ho inbox --json`;
     phases: team -> the work phases of its workflow profile (default: propose, apply, archive); a team without an
     archive phase gets no archive candidate (workflow-profiles D6);
@@ -253,8 +382,9 @@ def candidates(teams: list[tuple[str, str]], inboxes: dict[str, dict], shows: di
     held: items waiting for a handover's result (`held_items`), not offered as work (design H4); exceptions: a return
     by the sender releases a held item for one session per return (no-loop N1), and a cut session resumes once;
     skip: handover IDs paused in a goal run, which yield no candidate of any kind (paused-work D3); the candidates
-    they would have yielded are appended to `skipped` when given."""
-    found = _candidates(teams, inboxes, shows, records, held, phases)
+    they would have yielded are appended to `skipped` when given;
+    reviews: reviewed team -> reviewer team; gates: `review_gates` (reviewer-team-kind R6, R7)."""
+    found = _candidates(teams, inboxes, shows, records, held, phases, reviews or {}, gates or {})
     if not skip:
         return found
     if skipped is not None:
@@ -262,7 +392,7 @@ def candidates(teams: list[tuple[str, str]], inboxes: dict[str, dict], shows: di
     return [c for c in found if c.handover not in skip]
 
 
-def _candidates(teams, inboxes, shows, records, held, phases) -> list[Candidate]:
+def _candidates(teams, inboxes, shows, records, held, phases, reviews, gates) -> list[Candidate]:
     kinds = dict(teams)
     order = {tid: i for i, (tid, _) in enumerate(teams)}
     links = escalation_links(records)
@@ -292,14 +422,18 @@ def _candidates(teams, inboxes, shows, records, held, phases) -> list[Candidate]
             ))
         for item in inbox.get("to_review", []):
             hid, rec = item["id"], records.get(item["id"])
-            if _blocked(rec) or is_escalation(item, links):
+            if _blocked(rec) or is_escalation(item, links) or hid in gates:  # gated until the verdict (R6)
                 continue
             show = shows.get(hid, {})
+            if reviews and is_review_request({**item, **show}, records):  # processed by the dispatcher (R3, R7)
+                continue
             timed = _timeout_resume(rec, tid)  # the record's team is the worker; a review resume names the reviewer
             out.append(Candidate(
                 kind="review", team=tid, handover=hid, title=item.get("title", ""), phase="review",
                 recency=latest_activity(show) if show else item.get("last_activity", ""),
                 team_index=order[tid], resume_session=timed["session"] if timed else None, timeout_resume=timed,
+                review_verdicts=quoted_verdicts(show, [w for w in show.get("to") or [] if w in reviews])
+                if reviews and show else None,
             ))
     for hid, asked in waits.items():  # the sender's turn (decision-request D3)
         sender = asked[0]["sender"]

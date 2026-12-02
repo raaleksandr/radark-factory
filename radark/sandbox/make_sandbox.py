@@ -1,12 +1,14 @@
 """Create a throw-away sandbox for end-to-end checks (task 5.1, design D9).
 
-    python radark/sandbox/make_sandbox.py <empty-or-new-dir> [--force]
+    python radark/sandbox/make_sandbox.py <empty-or-new-dir> [--force] [--reviewer]
 
 Creates <dir>/hub (a hub made with `ho init`, same team ids as the real hub), three git repositories
 <dir>/repos/app (technical, workflow profile `openspec`), <dir>/repos/backend (technical, workflow profile `plain`,
 no OpenSpec) and <dir>/repos/product (product, with a tiny backlog), each with a minimal CLAUDE.md and
 .claude/settings.json pointing at the sandbox hub (OpenSpec, `openspec init --tools claude`, except `backend`), and
-<dir>/radark.toml for the dispatcher (no run_dir: the run directory is the default <dir>/.radark). Never touches the real hub or teams."""
+<dir>/radark.toml for the dispatcher (no run_dir: the run directory is the default <dir>/.radark). With --reviewer
+also <dir>/repos/qa, a reviewer team (kind `reviewer`, `reviews = ["app"]`, change reviewer-team-kind) with a tiny
+CLAUDE.md. Never touches the real hub or teams."""
 from __future__ import annotations
 
 import argparse
@@ -24,6 +26,7 @@ TEAMS = {
     "product": "the product product (sandbox)",
     "backend": "Backend (sandbox)",
     "games": "Games (sandbox)",
+    "qa": "QA reviewer (sandbox)",
     "owner": "Owner - human (sandbox)",
 }
 
@@ -65,6 +68,19 @@ This is a throw-away sandbox copy of the product team, used to test the dispatch
   set in `.claude/settings.json`; the hub guide is `AGENTS.md` in the hub directory).
 - Routine work (reviewing results, closing or returning handovers) needs no OpenSpec change.
 - Product goal: more weekly active users; the greeting is the first thing a new user sees.
+"""
+
+QA_CLAUDE = """# CLAUDE.md — qa (SANDBOX)
+
+This is a throw-away sandbox reviewer team, used to test the dispatcher's reviewer kind. No code here.
+
+## Team workflow
+- You are the reviewer team `qa`. You review the finished tasks of the technical team `app` read-only: git
+  log/show/diff and file reads in its repository; to run its tests, `git clone` it into your session temp
+  directory and run `python -m pytest -q` there. Never change the `app` repository.
+- Answer a review request with `ho respond <ID> --body-file <file>`; the first line is `Verdict: accepted` or
+  `Verdict: rejected`, then your reasons. Reject a change whose tests were weakened or do not test it.
+- Notes you want to keep go into this folder only.
 """
 
 BACKLOG = """# Backlog
@@ -131,6 +147,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("root")
     ap.add_argument("--force", action="store_true", help="delete the directory first if it exists")
+    ap.add_argument("--reviewer", action="store_true", help="add a reviewer team `qa` that reviews `app`")
     args = ap.parse_args(argv)
     root = Path(args.root).resolve()
     if root.exists() and any(root.iterdir()):
@@ -149,6 +166,14 @@ def main(argv=None) -> int:
     plain = team_repo(root, hub, "backend", PLAIN_CLAUDE, {"greet.py": GREET, "test_greet.py": TEST_GREET},
                       openspec=False)
     prod = team_repo(root, hub, "product", PRODUCT_CLAUDE, {"backlog/BACKLOG.md": BACKLOG})
+    qa = team_repo(root, hub, "qa", QA_CLAUDE, {}, openspec=False) if args.reviewer else None
+    reviewer = f"""
+[[teams]]
+id = "qa"
+repo = {toml_str(qa)}
+kind = "reviewer"
+reviews = ["app"]      # an independent read-only review of every finished task of app
+""" if qa else ""
 
     package_dir = Path(__file__).resolve().parents[1]
     config = f"""# Sandbox configuration written by {Path(__file__).name}
@@ -171,7 +196,7 @@ id = "backend"
 repo = {toml_str(plain)}
 kind = "technical"
 profile = "plain"      # workflow profile: one work session per handover, no OpenSpec
-
+{reviewer}
 [workflow]
 profile = "openspec"
 
@@ -189,7 +214,8 @@ session_max_minutes = 30
     machine.mkdir(exist_ok=True)
     (root / "machine-env.ps1").write_text(f"$env:RADARK_MACHINE_DIR = '{machine}'\n", encoding="utf-8")
     (root / "machine-env.sh").write_text(f"export RADARK_MACHINE_DIR='{machine}'\n", encoding="utf-8")
-    print(f"Sandbox ready in {root}\n  hub: {hub}\n  repos: {tech}, {plain} (plain), {prod}\n"
+    print(f"Sandbox ready in {root}\n  hub: {hub}\n  repos: {tech}, {plain} (plain), {prod}"
+          + (f", {qa} (reviewer)" if qa else "") + "\n"
           f"  machine directory: {machine}\n"
           f"    set it first: . {root / 'machine-env.ps1'}  (PowerShell)  or  . {root / 'machine-env.sh'}  (sh)\n"
           f"  run: python -m radark --config {root / 'radark.toml'} dry-run   (from {package_dir.parent})")

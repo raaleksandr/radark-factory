@@ -25,6 +25,7 @@ OUR_TOOLS = {"AskUserQuestion"}  # denied by our own hook; recorded through mark
 RECENT_EVENTS = 40  # events kept for the limit check's digest (check-session-at-time-limit D3)
 TEXT_CHARS, TOOL_CHARS = 300, 150
 GUARDED_TOOLS = ("Bash", "PowerShell", "Write", "Edit")  # the guard hook's matchers (fewer-owner-waits D1)
+REVIEWER_GUARDED = ("NotebookEdit",)  # added when a reviewer team is configured (reviewer-team-kind R9, R11)
 TEMP_VARS = ("TEMP", "TMP", "TMPDIR")  # point to the session temp directory (fewer-owner-waits D5)
 WRAP_UP = "wrap_up"  # `on_deadline` answer: stop the session and resume it with a wrap-up prompt (wrap-up W3)
 END_TIME = "end_time"  # interrupt cause of a session stopped at a strict end time (strict-end-time D2)
@@ -80,6 +81,11 @@ class SessionResult:
         return [m for m in self.markers if m.get("event") == event]
 
 
+def guarded_tools(cfg: Config) -> tuple[str, ...]:
+    reviewer = any(t.kind == "reviewer" for t in getattr(cfg, "teams", []))
+    return GUARDED_TOOLS + (REVIEWER_GUARDED if reviewer else ())
+
+
 def write_session_settings(cfg: Config) -> Path:
     """Hooks in exec form (no shell), passed with --settings so team repositories stay untouched."""
     def entry(script: str) -> dict:
@@ -88,7 +94,7 @@ def write_session_settings(cfg: Config) -> Path:
     settings = {"hooks": {
         "SessionStart": [{"hooks": [entry("session_start.py")]}],
         "PreToolUse": [{"matcher": "AskUserQuestion", "hooks": [entry("ask_user_question.py")]}]
-                      + [{"matcher": tool, "hooks": [entry("guard.py")]} for tool in GUARDED_TOOLS],
+                      + [{"matcher": tool, "hooks": [entry("guard.py")]} for tool in guarded_tools(cfg)],
         "PostToolUse": [{"hooks": [entry("post_tool_use.py")]}],  # every tool: wrap-up on demand (owner D4)
         "Stop": [{"hooks": [entry("stop.py")]}],
         "StopFailure": [{"hooks": [entry("stop_failure.py")]}],
@@ -147,6 +153,12 @@ def session_env(base: dict, cfg: Config, team: str, handover: str | None, sessio
         env["HARNESS_SYSTEM_TEMP"] = os.pathsep.join(dict.fromkeys(system))
         env["HARNESS_TEMP"] = str(temp_dir)
         env["HARNESS_REPO"] = str(cfg.team(team).repo)
+        readonly = cfg.readonly_repos(team)  # a reviewer session (reviewer-team-kind R9)
+        if readonly:
+            env["HARNESS_READONLY"] = os.pathsep.join(str(p) for p in readonly)
+            env["HARNESS_KIND"] = "reviewer"
+        else:
+            env.pop("HARNESS_READONLY", None)
         env.update({k: str(temp_dir) for k in TEMP_VARS})
     return env
 
@@ -292,7 +304,8 @@ class Runner:
         self.settings_path = write_session_settings(cfg)
 
     def command(self, prompt: str, session_id: str, resume: bool = False, tools: list[str] | None = None,
-                json_schema: dict | None = None, temp_dir: Path | None = None) -> list[str]:
+                json_schema: dict | None = None, temp_dir: Path | None = None, readonly=()) -> list[str]:
+        """`readonly`: the repositories a reviewer session reads (reviewer-team-kind R9), added with --add-dir."""
         cmd = list(self.cfg.claude) + ["-p", prompt]
         cmd += ["--resume", session_id] if resume else ["--session-id", session_id]
         cmd += [
@@ -304,6 +317,8 @@ class Runner:
         ]
         if temp_dir is not None:
             cmd += ["--add-dir", str(temp_dir)]
+        for path in readonly:
+            cmd += ["--add-dir", str(path)]
         if tools is not None:
             cmd += ["--tools", ",".join(tools), "--allowedTools", ",".join(tools)]
         if json_schema is not None:
@@ -355,7 +370,7 @@ class Runner:
         r.stream_path = str(stream_path)
         temp_dir = session_temp_dir(self.cfg, team)
         cmd = self.command(prompt, session_id, resume=bool(resume), tools=tools, json_schema=json_schema,
-                           temp_dir=temp_dir)
+                           temp_dir=temp_dir, readonly=self.cfg.readonly_repos(team))
         env = session_env(os.environ, self.cfg, team, handover, session_id, run_id, phase, temp_dir)
         flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0  # our Ctrl+C is handled by us
         now = self.clock

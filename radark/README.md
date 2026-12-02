@@ -29,7 +29,8 @@ given, whatever its name. Configuration keys are the same for both names.
 | `run_dir` | run-time directory (relative to the config file), used as given when set. Default `.radark`; if `.radark` does not exist but the legacy `.harness` does, `.harness`; if both exist: exit 2, remove or rename one or set `run_dir` |
 | `ho`, `claude` | command name on `PATH`, or a list such as `["python", "D:\\...\\ho.py"]` |
 | `owner_team` | hub team of the human owner, default `owner`; escalation handovers go there. It must be a hub team (`ho teams`) and must not be in `[[teams]]`; `run` / `dry-run` refuse to start otherwise |
-| `[[teams]]` `id`, `repo`, `kind`, `profile` | in priority order; `kind = "technical"` (the work phases of its profile: propose / apply / archive for `openspec`, apply only for `plain`) or `"product"` (act on handovers); `profile`: the team's workflow profile, default `[workflow] profile` (see **Workflow profiles**) |
+| `[[teams]]` `id`, `repo`, `kind`, `profile` | in priority order; `kind = "technical"` (the work phases of its profile: propose / apply / archive for `openspec`, apply only for `plain`) or `"product"` (act on handovers) or `"reviewer"` (an independent read-only review of every finished task of the technical teams it lists in `reviews`; see **Reviewer team**); `profile`: the team's workflow profile, default `[workflow] profile` (see **Workflow profiles**) |
+| `[[teams]]` `reviews`, `review_rounds` | a reviewer team only: `reviews = ["app"]`, the configured technical teams it reviews (one reviewer per technical team; empty or missing: it only handles handovers addressed to it, a note in `dry-run`); `review_rounds` 3 (integer ≥ 1: rejected verdicts per task before the owner is asked). Errors stop with exit 2: a reviewed team that is not configured or not `technical`, a team reviewed twice, either key on another kind |
 | `[workflow]` `profile`, `dir` | the pipeline-wide workflow profile, default `openspec` (built-in: `openspec`, `plain`); the profile directory for prompt overrides and user-defined profiles, default `workflows` next to the config file (may be absent; a `dir` given explicitly must exist). See **Workflow profiles** |
 | `[launch]` `permission_mode`, `extra_args` | default `auto`; `bypassPermissions` and `--bare` are refused |
 | `[answers]` `default`, `escalation_keywords` | the "choose the best variant" text; words that send a question to the owner (matched at a word start, case-insensitive, `ё` = `е`; the defaults include Russian stems such as `удал`, `пуш`, `депло`, `оплат`) |
@@ -308,6 +309,7 @@ python -m radark run --until 07:00 --until-strict       # ... and stop running s
 python -m radark run --keep-awake [WHEN]               # this run only: keep the computer from sleeping on its own (see Keep awake)
 python -m radark run --dry-run | dry-run                # read the hub, print the plan and owner answers; no session, no writes
 python -m radark plan [--steps N] [--goal FILE] [--max-sessions N]   # the next N steps (default 5) if every step succeeds
+python -m radark check                                  # read the configuration only: problems (exit 2), teams, review cycle
 python -m radark status                                 # machine directory, limits, other pipelines, slots, shared usage
 python -m radark test-slot [--] <command...>            # run a full test suite holding a machine test-run slot
 python -m radark escalations                            # escalated and stalled items with reasons
@@ -725,6 +727,77 @@ Manual fallback (still works): `escalations` lists items with their session and 
 ignored). If sending the handover failed (`escalation_send_failed`), only the manual path is available for that
 escalation.
 
+## Reviewer team
+
+A session that writes a change can also rewrite its own tests so that they pass. A team of kind `reviewer` is an
+independent judge: its own folder, its own instructions (`CLAUDE.md`), read-only access to the repositories of the
+technical teams it reviews. It checks **every** finished task of those teams before the sender's review.
+
+```toml
+[[teams]]
+id = "product"
+repo = '<product folder>'
+kind = "product"
+
+[[teams]]
+id = "app"
+repo = '<app repository>'
+kind = "technical"
+
+[[teams]]
+id = "qa"
+repo = '<reviewer folder>'
+kind = "reviewer"
+reviews = ["app"]        # the technical teams it reviews
+review_rounds = 3        # optional: rejected verdicts per task before the owner is asked
+```
+
+The start summary and `dry-run` show `Review: app -> qa (up to 3 rounds)`. A pipeline without a reviewer works exactly
+as before. The cycle uses only existing `ho` commands:
+
+1. **Review request.** When `app` records `done` on a task, the dispatcher (no session) sends a review request in
+   `app`'s name: `ho new --to qa --expects response --tag review --ref <task> --title "Review: <task title>"`. Its
+   body names the task, the repository, the commit range (from the branch head when the task's first session began to
+   the head now; a later round also names the range since the previous round and the previous rejection's reasons)
+   and the technical team's `CLAUDE.md` / `AGENTS.md` as the rules the work had to follow. One request per `done`: a
+   request newer than the latest `done` exists on the hub, so a restart neither loses nor repeats a round. Console:
+   `app HO-…: done; review request HO-… sent to qa (round 1)`; run log `review_requested`.
+2. **Verdict session.** The request is `qa`'s work in phase `verdict`. The prompt asks for a read-only review (does the
+   work do what the task asks, do the tests really test it) and an answer with `ho respond <request> --body-file
+   <file>` whose first line is `Verdict: accepted` or `Verdict: rejected`, then the reasons. The reviewer does not act on
+   the task's handover. Other handovers addressed to `qa` get ordinary `act` sessions with the same read-only rules.
+3. **Verdict on the hub.** The dispatcher comments the verdict on the task in `app`'s name (`Reviewer qa verdict (round
+   1, HO-…): accepted` and the reasons), closes the answered request and logs `review_verdict`. An answer without a
+   verdict line is returned to `qa` once (`ho return <request> --to qa`); a second one, or a declined request, is
+   escalated to the owner.
+4. **Review gate.** The sender (`product`) gets its `review` session only after an `accepted` verdict newer than
+   `app`'s latest `done`; its review prompt quotes every verdict under **Independent review**. Until then the task is
+   shown as `HO-… (app) waits for the reviewer's verdict (qa, HO-…, requested)` (states `missing`, `requested`,
+   `answered`, `rejected`, `escalated`): once on the console per change, and as `Held (waits for the reviewer's
+   verdict): …` in `dry-run` and `status`.
+5. **Rejected verdict.** The task goes back to `app` like a return, made by the dispatcher in the sender's name
+   (`ho return <task> --to app`, the reviewer's reasons as the return comment); `app`'s next `done` starts the next round.
+   After `review_rounds` rejections the task is escalated to the owner instead. A sender that is not a configured team
+   (the owner) is never acted for: the verdict comment is the result. A task that was already closed (auto-close) is
+   still reviewed; its verdict is only commented.
+6. **No pass-through.** A reviewer session that stalls, crashes or runs out of time follows the usual no-progress,
+   stall and escalation rules on the review request; the gate stays shut until there is an `accepted` verdict.
+
+**Read-only enforcement.** A reviewer session runs in its own folder; the reviewed repositories are added with
+`--add-dir` and named to the hooks in `HARNESS_READONLY`. The guard hook (rule `readonly`, on `Write`, `Edit`,
+`NotebookEdit`, `Bash`, `PowerShell`) denies a file write outside the reviewer's folder and the session temp directory,
+and a shell command that runs in or names a reviewed repository unless every part of it only reads (`git
+log/show/diff/status/blame/…`, `git clone <repository> <folder outside it>`, file readers, no output redirection);
+the deny reason names the allowed way (clone into the session temp directory to run a check). As a backstop the
+dispatcher compares the reviewed repositories' branch heads and `git status --porcelain` before and after each reviewer
+session: a difference is a `readonly_violation`; the verdict does not count (the request is returned to the reviewer)
+and the request is escalated to the owner. The dispatcher never repairs the repository. With parallel sessions, a
+reviewer session and a session in a repository it reviews never run at the same time.
+
+`plan` predicts the cycle: `app apply (finished; qa reviews (verdict))`, `qa verdict (accepted; product reviews)`,
+then `product review`.
+
+
 ## How it decides
 
 - **Selection:** `ho inbox --json` per team → `action_required` (work) and `to_review` (review), plus records in
@@ -751,7 +824,8 @@ escalation.
   escalation keyword ⇒ escalation; any other question ⇒ referred to product triage; otherwise one "continue"
   nudge (never twice in a row). `PreToolUse:AskUserQuestion` does the same for tool questions (see results:
   the tool is not offered in `-p`, so this is a safeguard). `StopFailure` → `usage_limit` marker.
-  `PreToolUse` on `Bash`, `PowerShell`, `Write`, `Edit` → the guard hook (`guard.py`, see *Routine denials* below).
+  `PreToolUse` on `Bash`, `PowerShell`, `Write`, `Edit` (and `NotebookEdit` when a reviewer team is configured) → the
+  guard hook (`guard.py`, see *Routine denials* below and **Reviewer team**).
 - **Routine denials** (change fewer-owner-waits). Routine commands that the permission mode denies used to end a
   session silently; three kinds now get a way forward.
   - *Session temp directory.* Every session, new or resumed, gets `<run_dir>/tmp/<team>/` (created if missing) as an
@@ -1100,10 +1174,10 @@ Read commands: `ho inbox --json`, `ho show <ID> --json`, `ho list --from <team> 
 (History: `id`, `title`, `status`, `expects`, `recipients` of every handover, archived ones included; Now: the
 titles from the same list).
 
-Write commands (escalation handovers only; team handovers are never changed):
+Write commands (escalation handovers, and the review cycle of a reviewer team — see **Reviewer team**; other team handovers are never changed):
 `HO_TEAM=<escalated team> ho new --to <owner_team> --expects response --auto-close --tag escalation --ref <item>
 --title ... --body - --json` (UTF-8 body on stdin), `ho close <escalation ID> --force -m "declined by owner"` (only
-if a declined escalation handover is still open), and `ho sync` after each write. `respond` and `decline` both
+if a declined escalation handover is still open), and `ho sync` after each write. With a reviewer team: `HO_TEAM=<technical team> ho new --to <reviewer> --expects response --tag review --ref <task>` (the review request), `ho comment <task> --body -` (the verdict), `ho close <request>`, `ho return <request> --to <reviewer>` (an answer without a verdict line) and `HO_TEAM=<sender> ho return <task> --to <technical team>` (a rejected verdict). `respond` and `decline` both
 auto-close the escalation handover (checked with ho on 2026-10-19).
 
 - `inbox`: `team`, `action_required[]`, `to_review[]`, `updates[]`, `warnings[]`; items: `id`, `title`, `from`,

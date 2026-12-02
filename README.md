@@ -64,6 +64,14 @@ profile in the team's `CLAUDE.md`, so a session started by hand works the same w
   do the task, run the tests that cover it, commit locally, and report with `ho done <ID> -m "<summary>"`.
 ```
 
+### Independent reviewer
+
+A team of kind `reviewer` (its own folder and `CLAUDE.md`, `reviews = ["app"]`) reviews every finished task of the
+technical teams it lists, read-only, before the sender's review: the dispatcher sends it a review request after each
+`done`, the reviewer answers `Verdict: accepted` or `Verdict: rejected` with reasons, the verdict is commented on the
+task, and a rejection goes back to the technical team like a return. The sender (for example `product`) reviews only
+after an accepted verdict and sees it in its prompt. See "Reviewer team" in [radark/README.md](radark/README.md).
+
 ## Quick start
 
 These lines assume a hub, team repositories and a Claude Code login already exist; to set them up, follow

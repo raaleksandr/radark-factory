@@ -1,0 +1,457 @@
+"""Team kind `reviewer`: an independent read-only review of every finished task (change reviewer-team-kind)."""
+import json
+import subprocess
+
+import pytest
+
+from radark import config as config_mod
+from radark import forecast, prompts
+from radark import select as sel
+from radark.__main__ import Dispatcher, main
+from radark.state import new_record
+from radark.tests.conftest import START, item, show, write_config
+
+H = "HO-20261202-ab12"  # product -> app
+T0, T1, T2, T3 = ("2026-11-02T09:00:00.000Z", "2026-11-02T10:00:00.000Z", "2026-11-02T11:00:00.000Z",
+                  "2026-11-02T12:00:00.000Z")
+TEAMS = [("product", "product"), ("app", "technical"), ("qa", "reviewer")]
+REVIEWS = {"app": "qa"}
+
+
+def reviewer_config(root, reviews='["app"]', extra_team="", teams=TEAMS):
+    path = write_config(root, triage=False, teams=teams)
+    text = path.read_text(encoding="utf-8").replace('kind = "reviewer"', f'kind = "reviewer"\nreviews = {reviews}'
+                                                    + (f"\n{extra_team}" if extra_team else ""))
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def renv(env):
+    env.config_path = reviewer_config(env.root)
+    return env
+
+
+# ---- 1. configuration
+
+def test_valid_reviewer_config(renv):
+    cfg = renv.cfg()
+    qa = cfg.team("qa")
+    assert (qa.kind, qa.reviews, qa.review_rounds) == ("reviewer", ["app"], 3)
+    assert cfg.reviewer_of("app") is qa and cfg.reviewer_of("product") is None
+    assert cfg.review_map() == {"app": "qa"}
+    assert cfg.readonly_repos("qa") == [cfg.team("app").repo] and cfg.readonly_repos("app") == []
+    text = config_mod.summary(cfg, "9.9.9")
+    assert "reviewer" in text and "(reviews app)" in text and "Review: app -> qa (up to 3 rounds)" in text
+
+
+@pytest.mark.parametrize("reviews, extra, message", [
+    ('["web"]', "", "team 'qa': reviews 'web', which is not configured in [[teams]]"),
+    ('["product"]', "", "team 'qa': reviews 'product', which is a product team"),
+    ('"app"', "", "team 'qa': reviews must be a list of team ids"),
+    ('["app"]', "review_rounds = 0", "team 'qa': review_rounds must be an integer of 1 or more"),
+    ('["app"]', 'review_rounds = "3"', "team 'qa': review_rounds must be an integer of 1 or more"),
+])
+def test_reviewer_config_errors(tmp_path, reviews, extra, message, capsys):
+    path = reviewer_config(tmp_path, reviews, extra)
+    with pytest.raises(config_mod.ConfigError, match=message.replace("(", r"\(").replace(")", r"\)")
+                       .replace("[", r"\[").replace("]", r"\]")):
+        config_mod.load(path)
+    assert main(["--config", str(path), "dry-run"]) == 2
+    assert message in capsys.readouterr().err
+    assert main(["--config", str(path), "check"]) == 2
+    assert message in capsys.readouterr().err
+
+
+def test_review_keys_on_other_kinds_and_two_reviewers(tmp_path):
+    path = write_config(tmp_path, triage=False, teams=TEAMS)
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text.replace('kind = "technical"', 'kind = "technical"\nreviews = ["app"]'), encoding="utf-8")
+    with pytest.raises(config_mod.ConfigError, match="team 'app': reviews is a setting of a reviewer team"):
+        config_mod.load(path)
+    two = TEAMS + [("qa2", "reviewer")]
+    path = write_config(tmp_path, triage=False, teams=two)
+    path.write_text(path.read_text(encoding="utf-8").replace('kind = "reviewer"', 'kind = "reviewer"\nreviews = ["app"]'),
+                    encoding="utf-8")
+    with pytest.raises(config_mod.ConfigError, match="team 'app' is reviewed by two reviewers"):
+        config_mod.load(path)
+
+
+def test_check_command_shows_the_review_cycle(renv, capsys):
+    assert main(["--config", str(renv.config_path), "check"]) == 0
+    out = capsys.readouterr().out
+    assert "Configuration OK" in out and "(reviews app)" in out and "Review: app -> qa (up to 3 rounds)" in out
+    assert renv.ho_calls() == []  # no hub
+
+
+def test_reviewer_without_reviews_is_a_note(tmp_path):
+    cfg = config_mod.load(write_config(tmp_path, triage=False, teams=TEAMS))
+    assert cfg.review_map() == {}
+    assert config_mod.review_notes(cfg) == [
+        "Note: reviewer team 'qa' reviews no team (reviews is empty); it only handles handovers addressed to it"]
+
+
+def test_pipeline_without_reviewer_loads_as_before(env):
+    cfg = env.cfg()
+    assert cfg.review_map() == {} and config_mod.review_lines(cfg) == []
+    assert "Review:" not in config_mod.summary(cfg, "9.9.9")
+
+
+# ---- 3. selection: the review gate
+
+def task_show(events=(), status="resolved", title="API draft"):
+    s = show(H, events, status=status, created=T0, title=title)
+    s.update({"from": "product", "to": ["app"], "expects": "done", "recipients": {"app": "done"}})
+    return s
+
+
+def request(rid="HO-20261202-rq01", created=T2, part="pending", status="open", ref=H):
+    return {"id": rid, "title": "Review: API draft", "from": "app", "to": ["qa"], "expects": "response",
+            "status": status, "tags": ["review"], "refs": [ref], "created": created, "recipients": {"qa": part}}
+
+
+def rec(team="app", phase="done", **kw):
+    r = new_record(team)
+    r.update(phase=phase, change="add-api-draft", **kw)
+    return r
+
+
+def gates_for(events, sent=(), records=None):
+    inboxes = {"product": {"action_required": [], "to_review": [item(H, title="API draft", last=T1)]}}
+    records = records if records is not None else {H: rec()}
+    return sel.review_gates(TEAMS, REVIEWS, inboxes, {H: task_show(events)}, {"app": list(sent)}, records)
+
+
+DONE = (T1, "app", "done", "Finished.")
+
+
+def verdict_event(at, verdict, rid="HO-20261202-rq01", rnd=1, reasons="Looks right."):
+    return (at, "app", "comment", sel.verdict_comment("qa", rnd, rid, verdict, reasons))
+
+
+def test_gate_states():
+    assert gates_for([DONE])[H][0]["state"] == "missing"
+    assert gates_for([DONE], [request()])[H][0]["state"] == "requested"
+    assert gates_for([DONE], [request(part="answered")])[H][0]["state"] == "answered"
+    assert gates_for([DONE], [request(part="declined")])[H][0]["state"] == "escalated"
+    stalled = rec(team="qa", phase="verdict")
+    stalled["flags"]["stalled"] = True
+    records = {H: rec(), "HO-20261202-rq01": stalled}
+    assert gates_for([DONE], [request()], records)[H][0]["state"] == "escalated"
+    assert gates_for([DONE, verdict_event(T3, "rejected")], [request(status="closed")])[H][0]["state"] == "rejected"
+    assert gates_for([DONE], [request(created=T0)])[H][0]["state"] == "missing"  # older than the done
+
+
+def test_gate_opens_only_after_an_accepted_verdict_newer_than_the_latest_done():
+    assert gates_for([DONE, verdict_event(T2, "accepted")], [request(status="closed")]) == {}
+    later_done = (T3, "app", "done", "Fixed.")
+    old = gates_for([DONE, verdict_event(T2, "accepted"), later_done], [request(status="closed")])
+    assert old[H][0]["state"] == "missing"
+
+
+def test_recipients_without_a_reviewer_are_never_gated():
+    inboxes = {"product": {"action_required": [], "to_review": [item(H, last=T1)]}}
+    assert sel.review_gates(TEAMS, {}, inboxes, {H: task_show([DONE])}, {}, {H: rec()}) == {}
+    assert sel.review_gates(TEAMS, REVIEWS, inboxes, {H: task_show([DONE])}, {}, {H: rec(team="backend")}) == {}
+
+
+def test_gated_task_yields_no_review_candidate_and_the_answered_request_is_not_one():
+    rid = "HO-20261202-rq01"
+    inboxes = {"product": {"action_required": [], "to_review": [item(H, title="API draft", last=T1)]},
+               "app": {"action_required": [], "to_review": [{**request(part="answered"), "last_activity": T2}]},
+               "qa": {"action_required": [], "to_review": []}}
+    shows = {H: task_show([DONE]), rid: {**request(part="answered"), "events": []}}
+    records = {H: rec()}
+    gates = sel.review_gates(TEAMS, REVIEWS, inboxes, shows, {"app": [request(part="answered")]}, records)
+    found = sel.candidates(TEAMS, inboxes, shows, records, reviews=REVIEWS, gates=gates)
+    assert found == []
+    open_ = sel.candidates(TEAMS, inboxes, shows, records, reviews=REVIEWS, gates={})
+    assert [(c.kind, c.team, c.handover) for c in open_] == [("review", "product", H)]
+
+
+def test_reviewer_work_phase():
+    assert sel.work_phase("reviewer", {"tags": ["review"], "refs": [H]}, None) == "verdict"
+    assert sel.work_phase("reviewer", {"tags": [], "refs": []}, None) == "act"
+    assert sel.work_phase("technical", {"tags": ["review"], "refs": [H]}, None) == "propose"
+
+
+# ---- 4. verdict
+
+def test_parse_verdict():
+    for body, verdict in (("Verdict: accepted\nok", "accepted"), ("verdict: REJECTED - tests weakened", "rejected"),
+                          ("\n\n**Verdict:** accepted", "accepted"), ("- Verdict: rejected", "rejected"),
+                          ("**Verdict**: accepted", "accepted")):
+        assert sel.parse_verdict(body) == verdict, body
+    for body in ("Looks fine.\nVerdict: accepted", "", "Verdict: maybe", "Accepted"):
+        assert sel.parse_verdict(body) is None, body
+    assert sel.verdict_reasons("Verdict: rejected\nTests weakened.\nFix them.") == "Tests weakened.\nFix them."
+
+
+def test_verdict_comment_round_trip():
+    s = task_show([DONE, verdict_event(T2, "rejected", reasons="Tests weakened.")])
+    [v] = sel.verdicts(s, "app")
+    assert (v["reviewer"], v["round"], v["request"], v["verdict"], v["reasons"]) == (
+        "qa", 1, "HO-20261202-rq01", "rejected", "Tests weakened.")
+    quoted = sel.quoted_verdicts(s, ["app"])
+    assert quoted == "Reviewer qa, round 1 (HO-20261202-rq01): rejected\n> Tests weakened."
+
+
+def test_prompts():
+    c = sel.Candidate(kind="review", team="product", handover=H, title="API draft", phase="review", recency="",
+                      team_index=0, review_verdicts="Reviewer qa, round 1 (R): accepted")
+    text = prompts.phase_prompt(c)
+    assert "Independent review" in text and "Reviewer qa, round 1 (R): accepted" in text
+    v = sel.Candidate(kind="work", team="qa", handover="HO-20261202-rq01", title="Review: API draft",
+                      phase="verdict", recency="", team_index=2)
+    text = prompts.verdict_prompt(v, task=H, repo="/repos/app")
+    assert "Phase: verdict" in text and "Verdict: accepted" in text and "read-only" in text
+    assert f"ho respond HO-20261202-rq01 --body-file" in text and f"Do not act on the task's handover {H}" in text
+    body = prompts.review_request_body(task=H, title="API draft", team="app", repo="/repos/app", rnd=2,
+                                       rng={"from": "aaa", "to": "ccc"},
+                                       previous={"range": {"from": "aaa", "to": "bbb"}, "reasons": "Tests weakened."},
+                                       instructions=["/repos/app/CLAUDE.md"])
+    assert "round 2" in body and "`aaa..ccc`" in body and "`bbb..ccc`" in body and "> Tests weakened." in body
+    assert "/repos/app/CLAUDE.md" in body and "Verdict: accepted" in body
+
+
+# ---- 6.2 prediction
+
+def test_forecast_predicts_the_review_step():
+    inboxes = {"product": {"action_required": [], "to_review": []},
+               "app": {"action_required": [item(H, title="API draft", my_state="acknowledged", last=T1)],
+                       "to_review": []}, "qa": {"action_required": [], "to_review": []}}
+    s = task_show([(T0, "app", "ack", "")], status="open")
+    s["recipients"] = {"app": "acknowledged"}
+    f = forecast.simulate(TEAMS, inboxes, {H: s}, {H: rec(phase="apply")}, None, 3, T3, reviews=REVIEWS, gates={})
+    assert [(x.team, x.phase, x.outcome) for x in f.steps] == [
+        ("app", "apply", "finished; qa reviews (verdict)"), ("qa", "verdict", "accepted; product reviews"),
+        ("product", "review", "accepted and closed")]
+
+
+def test_forecast_sends_a_missing_request_first():
+    inboxes = {"product": {"action_required": [], "to_review": [item(H, title="API draft", last=T1)]}}
+    gates = gates_for([DONE])
+    f = forecast.simulate(TEAMS, inboxes, {H: task_show([DONE])}, {H: rec()}, None, 2, T3, reviews=REVIEWS,
+                          gates=gates)
+    assert [(x.team, x.phase) for x in f.steps] == [("qa", "verdict"), ("product", "review")]
+
+
+# ---- 7. loop (fake `ho` / `claude`)
+
+def hub_with_done_task(env, sender="product"):
+    s = task_show([(T0, "app", "ack", ""), DONE])
+    s["from"] = sender
+    data = {f"show:{H}": s}
+    if sender == "product":
+        data["inbox:product"] = {"action_required": [], "to_review": [item(H, title="API draft", sender=sender,
+                                                                          last=T1)]}
+    env.set_hub(data)
+
+
+def setup(env):
+    hub_with_done_task(env)
+    lines = []
+    d = Dispatcher(env.cfg(), out=lines.append)
+    d.state.records[H] = rec(title="API draft")
+    d.state.save()
+    return d, lines
+
+
+def hub(env):
+    return json.loads(env.ho_data.read_text(encoding="utf-8"))
+
+
+def requests_sent(env):
+    return [h for h in hub(env).get("list:app", {}).get("items", []) if "review" in (h.get("tags") or [])]
+
+
+def respond(rid, text):
+    return {"ho": ["respond", rid, "-m", text]}
+
+
+def team_of(call):
+    return call["cwd"].replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def prompt_of(call):
+    return "\n".join(call["argv"])
+
+
+def log_events(env, kind):
+    text = (env.root / "run" / "runs.jsonl").read_text(encoding="utf-8")
+    return [e for e in map(json.loads, text.splitlines()) if e["event"] == kind]
+
+
+def test_accepted_verdict_then_product_review(renv):
+    d, lines = setup(renv)
+    d.review_step()  # the step the loop runs before selection: the request ID is known after it
+    [r1] = requests_sent(renv)
+    assert (r1["to"], r1["tags"], r1["refs"], r1["auto_close"]) == (["qa"], ["review"], [H], False)
+    d.review_step()  # a restart (or the next iteration) does not duplicate it
+    assert len(requests_sent(renv)) == 1
+    renv.set_claude({"qa": [{"steps": [START, respond(r1["id"], "Verdict: accepted\nThe tests test the change.")],
+                             "result": {"result": "Reviewed."}}],
+                     "product": [{"steps": [START, {"ho": ["close", H, "-m", "Accepted."]}],
+                                  "result": {"result": "Closed."}}]})
+    assert d.loop(once=True) == 0  # qa's verdict session
+    [call] = renv.claude_calls()
+    assert team_of(call) == "qa" and "Phase: verdict" in prompt_of(call)
+    assert renv.cfg().team("app").repo.name in str(call["argv"])  # --add-dir of the reviewed repository
+    assert any("waits for the reviewer's verdict (qa" in x for x in lines)
+    assert d.loop(once=True) == 0  # verdict recorded, then product's review
+    calls = renv.claude_calls()
+    assert [team_of(c) for c in calls] == ["qa", "product"]
+    assert "Independent review" in prompt_of(calls[1]) and "The tests test the change." in prompt_of(calls[1])
+    data = hub(renv)
+    assert data[f"show:{r1['id']}"]["status"] == "closed"
+    [comment] = [e for e in data[f"show:{H}"]["events"] if e["action"] == "comment"]
+    assert comment["team"] == "app" and comment["body"].startswith(f"Reviewer qa verdict (round 1, {r1['id']}): accepted")
+    [v] = log_events(renv, "review_verdict")
+    assert (v["handover"], v["verdict"], v["round"]) == (H, "accepted", 1)
+
+
+def test_rejected_verdict_returns_the_task_and_the_next_done_is_reviewed_again(renv):
+    d, lines = setup(renv)
+    d.review_step()
+    [r1] = requests_sent(renv)
+    renv.set_claude({"qa": [{"steps": [START, respond(r1["id"], "Verdict: rejected\nThe tests were weakened.")],
+                             "result": {"result": "Reviewed."}}],
+                     "app": [{"steps": [START, {"ho": ["done", H, "-m", "Fixed the tests."]}],
+                              "result": {"result": "Done."}}]})
+    assert d.loop(once=True) == 0  # qa rejects
+    assert d.loop(once=True) == 0  # verdict processed: returned to app; app applies the fix
+    data = hub(renv)
+    returns = [e for e in data[f"show:{H}"]["events"] if e["action"] == "return"]
+    assert [(e["team"], e["target"]) for e in returns] == [("product", "app")]
+    assert "The tests were weakened." in returns[0]["body"] and "made by the dispatcher" in returns[0]["body"]
+    calls = renv.claude_calls()
+    assert [team_of(c) for c in calls] == ["qa", "app"]
+    assert "The tests were weakened." in prompt_of(calls[1])
+    assert d.state.get(H)["phase"] == "done"
+    requests = requests_sent(renv)
+    assert len(requests) == 2  # sent right after app's done
+    r2 = requests[1]
+    assert "round 2" in hub(renv)[f"show:{r2['id']}"]["body"]
+    assert "The tests were weakened." in hub(renv)[f"show:{r2['id']}"]["body"]
+    assert d.state.get(H)["review"]["round"] == 2
+    # the task is in product's to_review again (the fake `done` does not move it)
+    data = hub(renv)
+    data["inbox:product"]["to_review"] = [item(H, title="API draft", last=T3)]
+    renv.set_hub(data)
+    renv.set_claude({"qa": [{"steps": [START, respond(r2["id"], "Verdict: accepted\nFixed.")],
+                             "result": {"result": "Reviewed."}}],
+                     "product": [{"steps": [START], "result": {"result": "Looked."}}]})
+    assert d.loop(once=True) == 0  # qa accepts round 2
+    assert d.loop(once=True) == 0  # product reviews
+    calls = renv.claude_calls()
+    assert [team_of(c) for c in calls] == ["qa", "app", "qa", "product"]
+    assert "round 2" in prompt_of(calls[-1]) and "rejected" in prompt_of(calls[-1])
+
+
+def test_rejections_up_to_the_round_limit_escalate(tmp_path, monkeypatch, env):
+    env.config_path = reviewer_config(env.root, extra_team="review_rounds = 1")
+    d, lines = setup(env)
+    d.review_step()
+    [r1] = requests_sent(env)
+    env.set_claude({"qa": [{"steps": [START, respond(r1["id"], "Verdict: rejected\nNo tests.")],
+                            "result": {"result": "Reviewed."}}]})
+    d.loop(once=True)
+    d._sent_scan = None  # the next iteration reads the hub again
+    d.review_step()
+    assert d.state.get(H)["flags"]["escalated"]
+    assert "reviewer qa rejected 1 times" in d.state.get(H)["reason"]
+    assert not [e for e in hub(env)[f"show:{H}"]["events"] if e["action"] == "return"]
+    assert [c["args"][0] for c in env.ho_calls() if c["args"][0] == "new"].count("new") == 2  # request, escalation
+
+
+def test_reviewer_stall_never_lets_the_task_through(renv, capsys):
+    d, lines = setup(renv)
+    renv.set_claude({"qa": [{"steps": [START], "result": {"result": "Thinking."}}]})
+    for _ in range(4):
+        assert d.loop(once=True) == 0
+    assert all(team_of(c) == "qa" for c in renv.claude_calls())
+    [r1] = requests_sent(renv)
+    assert d.state.get(r1["id"])["flags"]["stalled"]
+    d.plan()
+    assert d._review_gates[H][0]["state"] == "escalated"
+    assert main(["--config", str(renv.config_path), "escalations"]) == 0
+    out = capsys.readouterr().out
+    assert r1["id"] in out and "stalled" in out
+    assert main(["--config", str(renv.config_path), "status"]) == 0
+    held = f"Held (waits for the reviewer's verdict): {H} (app) waits for the reviewer's verdict (qa, {r1['id']}, "
+    assert held + "escalated)" in capsys.readouterr().out
+
+
+def test_answer_without_a_verdict_is_returned_once_then_escalated(renv):
+    d, lines = setup(renv)
+    d.review_step()
+    [r1] = requests_sent(renv)
+    renv.set_claude({"qa": [{"steps": [START, respond(r1["id"], "Looks fine to me.")], "result": {"result": "x"}},
+                            {"steps": [START, respond(r1["id"], "Still fine.")], "result": {"result": "x"}}]})
+    d.loop(once=True)
+    d.loop(once=True)  # returned to qa; qa answers again without a verdict
+    returns = [e for e in hub(renv)[f"show:{r1['id']}"]["events"] if e["action"] == "return"]
+    assert [(e["team"], e["target"]) for e in returns] == [("app", "qa")]
+    d._sent_scan = None
+    d.review_step()
+    assert d.state.get(r1["id"])["flags"]["escalated"]
+    assert d.state.get(r1["id"])["reason"] == "review without a verdict"
+
+
+def git(repo, *args):
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+
+def test_reviewer_changing_the_reviewed_repository_voids_the_verdict(renv):
+    app = renv.cfg().team("app").repo
+    git(app, "init", "-q")
+    git(app, "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "base")
+    d, lines = setup(renv)
+    d.review_step()
+    [r1] = requests_sent(renv)
+    write = {"cmd": ["python", "-c", f"open(r'{app / 'hack.txt'}', 'w').write('x')"]}
+    renv.set_claude({"qa": [{"steps": [START, write, respond(r1["id"], "Verdict: accepted\nok")],
+                             "result": {"result": "x"}}]})
+    d.loop(once=True)
+    [v] = log_events(renv, "readonly_violation")
+    assert v["handover"] == r1["id"]
+    assert d.state.get(r1["id"])["flags"]["escalated"]
+    d._sent_scan = None
+    d.review_step()
+    assert [e for e in hub(renv)[f"show:{H}"]["events"] if e["action"] == "comment"] == []  # verdict not processed
+    assert any("changed the reviewed repository" in x for x in lines)
+
+
+def test_direct_handover_to_the_reviewer_is_an_act_session(renv):
+    q = "HO-20261202-qq01"
+    s = show(q, created=T0, title="Which checks do you run?")
+    s.update({"from": "product", "to": ["qa"], "expects": "response"})
+    renv.set_hub({f"show:{q}": s, "inbox:qa": {"action_required": [
+        item(q, title="Which checks do you run?", expects="response", last=T0)], "to_review": []}})
+    d = Dispatcher(renv.cfg(), out=[].append)
+    renv.set_claude({"qa": [{"steps": [START], "result": {"result": "x"}}]})
+    d.loop(once=True)
+    [call] = renv.claude_calls()
+    assert team_of(call) == "qa" and "Phase: act" in prompt_of(call) and "read-only" in prompt_of(call)
+
+
+def test_pipeline_without_a_reviewer_goes_straight_to_product_review(env):
+    d, lines = setup(env)
+    env.set_claude([{"steps": [START], "result": {"result": "Looked."}}])
+    assert d.loop(once=True) == 0
+    assert [team_of(c) for c in env.claude_calls()] == ["product"]
+    assert [c for c in env.ho_calls() if c["args"][0] == "new"] == []
+    assert "Independent review" not in prompt_of(env.claude_calls()[0])
+
+
+def test_dry_run_and_plan_show_the_review_step(renv, capsys):
+    setup(renv)
+    capsys.readouterr()
+    assert main(["--config", str(renv.config_path), "dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "Review: app -> qa (up to 3 rounds)" in out
+    assert f"Held (waits for the reviewer's verdict): {H} (app) waits for the reviewer's verdict (qa, missing)" in out
+    assert requests_sent(renv) == []  # a dry run sends nothing
+    assert main(["--config", str(renv.config_path), "plan", "--steps", "2"]) == 0
+    out = capsys.readouterr().out
+    assert "qa" in out and "verdict" in out

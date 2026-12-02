@@ -281,3 +281,92 @@ def test_script_marker_carries_tool_use_id_and_reason(setup):
     assert (first["tool_use_id"], first["tool"], first["input"]) == ("toolu_1", "Bash", "echo x > /tmp/check.sh")
     assert first["reason"] == guard.temp_reason(str(setup["temp"]))
     assert "tool_use_id" not in second and second["reason"] == guard.DISCARD_REASON
+
+
+# ---- reviewer sessions: the reviewed repository is read-only (reviewer-team-kind R9, task 5.3)
+
+@pytest.fixture
+def review(tmp_path):
+    qa = tmp_path / "repos" / "qa"
+    qa.mkdir(parents=True)
+    app = tmp_path / "repos" / "app"
+    (app / "src").mkdir(parents=True)
+    (app / "src" / "cache.py").write_text("x = 1\n")
+    temp = tmp_path / "run" / "tmp" / "qa"
+    temp.mkdir(parents=True)
+    env = {"HARNESS_REPO": str(qa), "HARNESS_TEMP": str(temp), "HARNESS_SYSTEM_TEMP": str(tmp_path / "systemp"),
+           "HARNESS_READONLY": str(app), "HARNESS_TEAM": "qa", "HARNESS_RUN_DIR": str(tmp_path / "run")}
+    return {"qa": qa, "app": app, "temp": temp, "env": env}
+
+
+def ro(s, data, cwd=None):
+    return guard.decide({"cwd": str(cwd or s["qa"]), **data}, s["env"])
+
+
+def edit(tool, path):
+    key = "notebook_path" if tool == "NotebookEdit" else "file_path"
+    return {"tool_name": tool, "tool_input": {key: str(path), "content": "x"}}
+
+
+@pytest.mark.parametrize("tool", ["Write", "Edit", "NotebookEdit"])
+def test_reviewer_edits_in_the_reviewed_repo_are_denied(review, tool):
+    decision, reason, rule = ro(review, edit(tool, review["app"] / "src" / "cache.py"))
+    assert (decision, rule) == ("deny", "readonly")
+    assert "read-only" in reason and "git clone" in reason and str(review["temp"]) in reason
+    assert ro(review, edit(tool, review["qa"] / "notes.md")) is None
+    assert ro(review, edit(tool, review["temp"] / "x" / "f.py")) is None
+
+
+@pytest.mark.parametrize("command", [
+    "git commit -am fix",
+    "git -C {app} commit -m x",
+    "rm {app}/src/cache.py",
+    "echo x > {app}/f",
+    "sed -i s/1/2/ {app}/src/cache.py",
+    "cd {app} && git reset --hard",
+    "git -C {app} checkout -- src/cache.py",
+    "python -m pytest {app}",
+    "cat {app}/src/cache.py | tee {app}/copy.py",
+    "git clone {app} {app}/inner",
+])
+def test_reviewer_writes_in_the_reviewed_repo_are_denied(review, command):
+    cwd = review["app"] if "{app}" not in command else None
+    decision, _, rule = ro(review, shell(command.format(app=review["app"])), cwd=cwd)
+    assert (decision, rule) == ("deny", "readonly"), command
+
+
+def test_reviewer_spellings_and_relative_paths(review):
+    app = str(review["app"])
+    for spelled in (app.replace("\\", "/"), app.replace("/", "\\")):
+        assert ro(review, shell(f"rm -rf {spelled}/src"))[0] == "deny", spelled
+    assert ro(review, shell("rm ../app/src/cache.py"))[0] == "deny"
+    assert ro(review, shell("Set-Content ../app/src/cache.py 'y'", tool="PowerShell"))[0] == "deny"
+    if os.name == "nt":
+        assert ro(review, shell(f"rm {app.upper()}/src/cache.py"))[0] == "deny"
+        msys = guard._msys(app)
+        assert ro(review, shell(f"touch {msys}/x"))[0] == "deny"
+
+
+@pytest.mark.parametrize("command", [
+    "git -C {app} log --oneline -5",
+    "git -C {app} show HEAD",
+    "git -C {app} diff abc..def",
+    "cat {app}/src/cache.py",
+    "rg cache {app}",
+    "git clone {app} {temp}/app",
+    "cd {app}",
+    "git -C {app} status --porcelain 2>&1",
+    "Get-Content {app}/src/cache.py | Select-String x",
+])
+def test_reviewer_reads_are_not_denied(review, command):
+    text = command.format(app=review["app"], temp=review["temp"])
+    assert ro(review, shell(text, tool="PowerShell" if text.startswith("Get-") else "Bash")) is None, text
+    assert ro(review, shell("git log -3"), cwd=review["app"]) is None
+
+
+def test_no_readonly_env_changes_nothing(review):
+    env = {k: v for k, v in review["env"].items() if k != "HARNESS_READONLY"}
+    data = {"cwd": str(review["qa"]), **edit("Write", review["app"] / "src" / "cache.py")}
+    assert guard.decide(data, env) is None
+    assert guard.decide({"cwd": str(review["qa"]), **edit("NotebookEdit", review["app"] / "n.ipynb")}, env) is None
+    assert guard.decide({"cwd": str(review["qa"]), **shell(f"git -C {review['app']} commit -m x")}, env) is None
