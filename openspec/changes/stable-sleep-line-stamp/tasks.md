@@ -29,7 +29,7 @@ Handover: HO-20261202-32ac. Archiving and spec sync are a separate phase after t
       (report them, no retries or skips).
 - [x] 4.3 The diff holds no private paths, names or hub excerpts.
 - [x] 4.4 Commit locally (no push, tag, release or reinstall), citing HO-20261202-32ac.
-- [ ] 4.5 `ho done HO-20261202-32ac -m "<summary: cause, fix, boundary test, checked tests, suite result>"`.
+- [x] 4.5 `ho done HO-20261202-32ac -m "<summary: cause, fix, boundary test, checked tests, suite result>"`.
 
 ## Apply notes
 
