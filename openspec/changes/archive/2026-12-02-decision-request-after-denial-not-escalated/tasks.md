@@ -41,3 +41,9 @@ run excerpts); examples use `product`, `app`, `backend`. radark-handover is not 
       failing or flaky tests handled and reported per hub `AGENTS.md` §10
 - [x] 3.3 Commit locally (citing HO-20261202-6r4v); `ho done HO-20261202-6r4v -m "..."` with the behaviour, the
       change name, commits and full-suite counts
+
+## Notes (archive)
+
+- Archived after the author closed HO-20261202-6r4v; the delta was synced into
+  `openspec/specs/harness-dispatcher/spec.md` (requirement `Permission denial before a decision request` added,
+  `Visibility of a denial that was not escalated` replaced with its new text and scenario).
