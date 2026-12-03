@@ -69,7 +69,7 @@ syncing its specs are not part of this work (a separate phase after the author c
   AGENTS.md §10 (no retries, no skips). Verify: test counts recorded for the report.
 - [x] 5.2 Commit locally (no push, tag, release or reinstall), citing HO-20261203-6ptp; check the diff holds nothing
   private. Verify: `git log` shows the commits.
-- [ ] 5.3 Report with `ho done HO-20261203-6ptp -m "<commits, change name, test count, decisions D1, D3, D5, D6>"`
+- [x] 5.3 Report with `ho done HO-20261203-6ptp -m "<commits, change name, test count, decisions D1, D3, D5, D6>"`
   and `ho sync`. Verify: `ho show HO-20261203-6ptp --json` shows radark-factory `done`.
 
 ## Notes (apply)
