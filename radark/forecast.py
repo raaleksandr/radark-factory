@@ -11,6 +11,7 @@ import datetime as dt
 from dataclasses import dataclass, field
 
 from . import select as sel
+from . import waits as waits_mod
 from .state import new_record
 
 PLACEHOLDER = "<proposed>"  # the change a predicted propose creates; printed as "change to be proposed"
@@ -60,17 +61,27 @@ def simulate(teams: list[tuple[str, str]], inboxes: dict[str, dict], shows: dict
              goal: bool = False, idle_ask: bool = False, product: str | None = None,
              skip: set[str] = frozenset(), phases: dict[str, tuple[str, ...]] | None = None,
              paused: dict[str, str] | None = None, goal_work: set[str] = frozenset(),
-             reviews: dict[str, list[str]] | None = None, gates: dict[str, list] | None = None) -> Forecast:
+             reviews: dict[str, list[str]] | None = None, gates: dict[str, list] | None = None,
+             waits: dict[str, dict] | None = None) -> Forecast:
     """The next `steps` steps of a run on this snapshot; `skip`: items the next loop would escalate (as in dry-run);
     `phases`: team -> its workflow profile's work phases (workflow-profiles D6); `paused`: handover ID -> reason for
     the items a goal run gives no session, listed apart instead of as steps, and `goal_work`: the goal run's goal work,
     picked first (goal-run-keeps-paused-work-paused D5, D6); `reviews`: reviewed team -> its reviewer teams and `gates`:
-    the tasks waiting for a reviewer's verdict now (reviewer-team-kind R10). The inputs are not changed."""
+    the tasks waiting for a reviewer's verdict now (reviewer-team-kind R10); `waits`: handover ID -> {team, condition}
+    for the items held by a wait their session reported (session-wait-holds-item D8): a handover condition holds after
+    a predicted step that finishes or closes that handover, time and goal-check waits stay held with a note. The
+    inputs are not changed."""
     inboxes, shows, records = copy.deepcopy(inboxes), copy.deepcopy(shows), copy.deepcopy(records)
     held = copy.deepcopy(held or {})
     reviews, gates = dict(reviews or {}), copy.deepcopy(gates or {})
+    waits = copy.deepcopy(waits or {})
+    for hid, w in waits.items():
+        cond = waits_mod.parse(w["condition"])
+        if not isinstance(cond, waits_mod.Condition) or cond.kind != "handover":
+            waits[hid] = {**w, "note": f"{hid} waits for {w['condition']}: not predicted"}
     t = start_time(now, inboxes, shows)
     out = Forecast()
+    out.notes += [w["note"] for w in waits.values() if w.get("note")]
     kinds = dict(teams)
     for hid, entries in gates.items():  # a request the next loop sends first (R2)
         for e in entries:
@@ -80,7 +91,7 @@ def simulate(teams: list[tuple[str, str]], inboxes: dict[str, dict], shows: dict
     while len(out.steps) < steps:
         left_out: list[sel.Candidate] = []
         found = sel.candidates(teams, inboxes, shows, records, held, phases, skip=paused, skipped=left_out,
-                               reviews=reviews, gates=gates)
+                               reviews=reviews, gates=gates, waits={h: w["team"] for h, w in waits.items()})
         for c in found:
             c.goal_work = c.handover in goal_work
         for c in left_out:
@@ -100,8 +111,20 @@ def simulate(teams: list[tuple[str, str]], inboxes: dict[str, dict], shows: dict
         title = cand.title or shows.get(cand.handover, {}).get("title", "")
         outcome = apply_outcome(cand, kinds, inboxes, shows, records, held, ts(t), out.notes, reviews, gates)
         out.steps.append(Step(cand.team, cand.phase, cand.handover, title, outcome, resume=bool(cand.timeout_resume)))
+        lift_waits(waits, cand.handover, shows)
         t += dt.timedelta(seconds=1)
     return out
+
+
+def lift_waits(waits: dict[str, dict], hid: str | None, shows: dict) -> None:
+    """A predicted step on `hid`: the waits for it that now hold end (session-wait-holds-item D8)."""
+    for item, w in list(waits.items()):
+        cond = waits_mod.parse(w["condition"])
+        if isinstance(cond, waits_mod.Condition) and cond.kind == "handover" and cond.handover == hid:
+            state, _ = waits_mod.evaluate(cond, waits_mod.Context(show=lambda _id: shows[hid], now=dt.datetime.now()),
+                                          w.get("since") or "")
+            if state == "met":
+                del waits[item]
 
 
 def review_request(inboxes: dict, shows: dict, task: str, worker: str, reviewer: str, at: str) -> str:

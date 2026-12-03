@@ -118,6 +118,15 @@ def delegate_note(handover: str) -> str:
     return DELEGATE_NOTE.replace("<ID>", handover)
 
 
+# apply (new and returned), act and review prompts, core-owned (session-wait-holds-item D7)
+WAIT_NOTE = (
+    "If you only wait for something else, end your final message with one line `WAITING: <condition>`, where the "
+    "condition is `<handover ID> closed`, `<handover ID> finished`, `time <YYYY-MM-DD>T<HH:MM>` (local time) or "
+    "`goal check`; the dispatcher then holds this handover until the condition holds and does not count the wait as "
+    "no progress."
+)
+
+
 def _profile(profile: Profile | None) -> Profile:
     return profile or workflow.builtin()
 
@@ -224,6 +233,8 @@ def phase_prompt(c: Candidate, goal: str | None = None, denials: list[dict] | No
         body += "\n\n" + decision_note(c.handover)
     if c.phase in ("apply", "act"):  # core-owned (delegated-work-holds-item D6)
         body += "\n\n" + delegate_note(c.handover)
+    if c.phase in ("apply", "act", "review"):  # core-owned (session-wait-holds-item D7)
+        body += "\n\n" + WAIT_NOTE
     return _with_rule(head + body, goal, no_goal, p.render("standing-rule", values))
 
 

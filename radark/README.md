@@ -706,6 +706,39 @@ finished, unknown or other teams' IDs do not hold. The hold ends, and the except
 `ho show` of the item or `ho list --from` of its team keeps the stored hold. Console, run log, `dry-run` and
 `status`: `HO-… (app) waits for HO-… (delegated, backend, pending); not selected until it is finished`.
 
+**A session that reports a wait.** A team that keeps an item open on purpose until something else happens ends its
+final message with one line `WAITING: <condition>`; the apply (new and returned), act and review prompts say so. The
+keyword is case-insensitive, leading spaces, Markdown list or emphasis marks and backticks around the condition are
+ignored, and only the last such line counts. The conditions (the module `radark/waits.py`, shared with later rules):
+
+| condition | holds when |
+|---|---|
+| `HO-20261203-cd34 closed` | the handover is closed and every recipient's part is finished |
+| `HO-20261203-cd34 finished` (alias `… done`) | every recipient's part is finished as `ho` defines it per `expects` |
+| `time 2026-12-04T09:00` (a space instead of `T` accepted) | the dispatcher computer's local time has reached that minute |
+| `goal check` | in a goal run, a goal check session has ended after the wait started |
+
+Handover IDs are full IDs. The line is read only when the session ended `finished` (not error, interrupted, usage
+limit or waiting for the owner), in every work phase but archive; a `BLOCKED: owner` line in the same message wins
+(run log `wait_ignored`). A valid wait that does not hold yet is kept in the item's record (`wait`: condition, since,
+team, phase); the session is not counted as one without progress (the counter neither grows nor resets), and from
+then on the waiting team gets no session for that item — no phase, no review, no resume, no denial retry — while
+other teams' sessions on it (the sender's review or decision turn) are not affected. The wait ends when its condition
+holds, when the item's sender returns it to the team after the wait started, or when the item is closed or in no
+team's lists; a failing `ho show` keeps it. A wait for a handover **goes wrong** when a recipient declines the
+awaited handover or it is closed with an unfinished part (a forced close, or the hub no longer knows it): the wait
+ends and the item is escalated to the owner with the reason `wait went wrong: <condition>: <what happened>` — the
+only case the owner hears of a wait. A condition that already holds at the end of the session holds nothing. An
+**invalid** wait (bad grammar, a short or unknown handover ID, the item itself, `goal check` outside a goal run) holds
+nothing either and the session counts as without the line. Console and run log: the session's end line ends with
+`; held: waits for HO-… closed`, then `12:31  HO-… (product) held: waits for HO-… closed` (`waiting_on_condition`),
+later once `HO-… (product): HO-… closed holds; selectable again` (or `returned by app; selectable again`,
+`wait_lifted`), `HO-… (product): wait went wrong: …; escalated` (`wait_went_wrong`), or
+`! HO-… (product): invalid wait "<line>": <reason>; not held` (`invalid_wait`). `dry-run`, `run --dry-run` and
+`status` print `Held (waits for a condition): HO-… (product) waits for <condition> since <time>`; `plan` lifts a
+handover wait after a predicted step that finishes or closes that handover and keeps time and goal-check waits held
+with a note. No `ho` change is needed: everything is read from `ho show --json`.
+
 **Asking the sender for a decision.** A worker that needs the sender of its handover to decide something (accept a
 part, choose an option, answer a question) asks with `ho comment <ID> -m "Decision needed: <question>"` and ends its
 session; the propose, apply (new and returned) and act prompts say so. The marker is the first non-empty line of the

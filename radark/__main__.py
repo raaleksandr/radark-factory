@@ -29,10 +29,11 @@ from . import forecast
 from . import machine as machine_mod
 from . import prompts
 from . import select as sel
+from . import waits as waits_mod
 from . import workflow
 from .awake import FORMS as KEEP_AWAKE_FORMS, KeepAwake, Keeper, cover_end_time, parse_keep_awake, wanted
 from .clock import Sleep, SleepWatch, awake, parse_until
-from .hub import Hub, HoError, check_ho, hub_lock_message
+from .hub import Hub, HoError, HoNotFound, check_ho, hub_lock_message
 from .runner import (END_TIME, OWNER_HARD, OWNER_STOP, OWNER_WRAP_UP, STOP, WRAP_UP, Runner, SessionResult,
                      kill_pid_tree, read_markers, session_temp_dir)
 from .state import GoalRun, RunLog, State, now_ts, read_goal, write_json_atomic
@@ -196,6 +197,7 @@ class Dispatcher:
         self._seen: tuple[dict, dict] | None = None  # the last fetch, kept for `item_team` (read-only views D1)
         self._sender_waits: dict[str, list[dict]] = {}  # the last selection's decision requests (decision-request D5)
         self._review_gates: dict[str, list[dict]] = {}  # the last selection's review gates (reviewer-team-kind R6)
+        self._condition_waits: list[dict] = []  # the last selection's held waits (session-wait-holds-item D8)
         self.dry = False  # dry-run: reads only, writes no goal.json
         self._started_once = False
         self._drain_note = False
@@ -347,6 +349,7 @@ class Dispatcher:
     def plan(self, held: dict[str, list] | None = None, dry: bool = False) -> list[sel.Candidate]:
         """`dry`: a dry run only reports the items it would finish without an archive phase."""
         teams, inboxes, shows, held = self.snapshot(held)
+        cond = self.condition_waits(inboxes, shows, dry)  # before candidates (session-wait-holds-item D4)
         self._sender_waits = sel.sender_waits(teams, inboxes, shows, self.state.records)
         reviews = self.cfg.review_map()
         gates = self.review_gates(teams, inboxes, shows, dry) if reviews else {}
@@ -361,11 +364,11 @@ class Dispatcher:
                 self.finish_without_archive(hid)
         if self.goal is None:
             return sel.ordered(sel.candidates(teams, inboxes, shows, self.state.records, held,
-                                              self.cfg.team_phases(), reviews=reviews, gates=gates))
+                                              self.cfg.team_phases(), reviews=reviews, gates=gates, waits=cond))
         skips, work = self.goal_skips()
         skipped: list[sel.Candidate] = []
         cands = sel.candidates(teams, inboxes, shows, self.state.records, held, self.cfg.team_phases(),
-                               skip=skips, skipped=skipped, reviews=reviews, gates=gates)
+                               skip=skips, skipped=skipped, reviews=reviews, gates=gates, waits=cond)
         for c in cands:
             c.goal_work = c.handover in work
         if not dry:
@@ -1052,6 +1055,8 @@ class Dispatcher:
         stopped = stopped or end_wrap or owner_resume
         if self._cleanup_pending and not stopped:  # a wrapped-up session counts once its wrap-up ends (D2, D7)
             self.ended_goal_given(team, r)
+        if work and not stopped and r.outcome == "finished" and phase != "archive":  # session-wait-holds-item D3
+            r.wait = self.read_wait(team, handover, phase, r)
         self.log.write("session_end", team=team, handover=handover, phase=phase, session=r.session_id, **tag,
                        exit_code=r.exit_code, outcome=r.outcome, duration_s=r.duration_s,
                        auto_answers=len(r.markers_of("auto_answer")), denials=len(r.denials),
@@ -1694,6 +1699,12 @@ class Dispatcher:
                                            **({"limit_reason": r.limit_reason} if r.limit_reason else {})}
         else:
             rec.pop("resume_after_timeout", None)
+        if r.wait is not None:  # held, not counted: the counter neither grows nor resets (session-wait-holds-item D3)
+            rec["wait"] = r.wait
+            self.log.write("waiting_on_condition", team=team, handover=hid, session=r.session_id,
+                           condition=r.wait["condition"], since=r.wait["since"], phase=r.wait["phase"])
+            self.out(f"{stamp()}  {hid} ({team}) held: waits for {r.wait['condition']}")
+            return
         if progress:
             rec["no_progress"] = 0
         else:
@@ -2326,6 +2337,103 @@ class Dispatcher:
             self.state.save()
         return held
 
+    # ---- a wait the session reported (session-wait-holds-item)
+
+    def wait_context(self, shows: dict | None = None) -> waits_mod.Context:
+        """What a condition is decided from: `ho show` (from `shows` when there), the local time, the goal check."""
+        def show(hid: str) -> dict:
+            return (shows or {}).get(hid) or self.hub.show(hid)
+        return waits_mod.Context(show=show, now=local_now(),
+                                 goal_check_ended=self.goal.check_ended if self.goal else None)
+
+    def read_wait(self, team: str, hid: str, phase: str, r: SessionResult) -> dict | None:
+        """The session's `WAITING:` line (D3): a valid wait that does not hold yet, to store; None otherwise. An
+        invalid one is reported once and does not hold (A5); a `BLOCKED: owner` line wins."""
+        line = waits_mod.parse_wait_line(r.result_text)
+        if line is None:
+            return None
+        if prompts.parse_blocked(r.result_text) or prompts.parse_blocked(r.assistant_text):
+            self.log.write("wait_ignored", team=team, handover=hid, session=r.session_id, line=line,
+                           reason="BLOCKED: owner line in the same message")
+            return None
+        cond = waits_mod.parse(line)
+        reason = cond.reason if isinstance(cond, waits_mod.Invalid) else None
+        if reason is None and cond.kind == "handover" and cond.handover == hid:
+            reason = "names the item itself"
+        if reason is None and cond.kind == "goal_check" and self.goal is None:
+            reason = "goal check outside a goal run"
+        state = "unmet"
+        if reason is None and cond.kind in ("handover", "time"):
+            try:
+                state, _ = waits_mod.evaluate(cond, self.wait_context(), now_ts())
+            except HoNotFound:
+                reason = "unknown handover"
+            except HoError as exc:  # kept and decided at the next check (H2)
+                self.problem(f"ho show {cond.handover} failed: {exc}")
+        if reason:
+            self.log.write("invalid_wait", team=team, handover=hid, session=r.session_id, line=line, reason=reason)
+            self.problem(f'{hid} ({team}): invalid wait "{line}": {reason}; not held')
+            return None
+        if state == "met":  # already true: not held, the session counts as usual
+            self.log.write("wait_already_met", team=team, handover=hid, session=r.session_id,
+                           condition=cond.text())
+            return None
+        return {"condition": cond.text(), "since": now_ts(), "team": team, "phase": phase}
+
+    def condition_waits(self, inboxes: dict[str, dict], shows: dict[str, dict], dry: bool = False) -> dict[str, str]:
+        """Decide the stored waits (D4, D5): handover ID -> the team still held. Lifted when the condition holds or
+        the item's sender returned it after the wait began, dropped when the item is closed or in no team's lists,
+        escalated when it went wrong. A failing hub call keeps the wait. `dry` (dry-run, plan): nothing changes."""
+        held: dict[str, str] = {}
+        self._condition_waits = []
+        listed = {i["id"] for inbox in inboxes.values() for group in ("action_required", "to_review")
+                  for i in inbox.get(group, [])}
+        ctx = self.wait_context(shows)
+        changed = False
+        for hid, rec in list(self.state.records.items()):
+            w = rec.get("wait")
+            if not isinstance(w, dict) or self.state.blocked(hid):
+                continue
+            team, text, since = w.get("team"), w.get("condition") or "", w.get("since") or ""
+            show = shows.get(hid)
+            cond = waits_mod.parse(text)
+            mine = next((i for i in (inboxes.get(team) or {}).get("action_required", []) if i["id"] == hid), None)
+            if hid not in listed or (show and sel.is_closed(show)) or not isinstance(cond, waits_mod.Condition):
+                outcome, detail = "dropped", "closed" if show and sel.is_closed(show) else "not listed"
+            elif mine and mine.get("my_state") == "returned" and show and (sel.latest_return(show, team) or "") > since:
+                outcome, detail = "returned", f"returned by {show.get('from') or mine.get('from') or 'its sender'}"
+            else:
+                try:
+                    outcome, detail = waits_mod.evaluate(cond, ctx, since)
+                except HoNotFound:
+                    outcome, detail = "wrong", "the hub no longer knows it"
+                except HoError as exc:
+                    self.problem(f"ho show {cond.handover} failed: {exc}")
+                    outcome, detail = "unmet", ""
+            if outcome == "unmet" or (dry and outcome == "wrong"):  # a dry run shows it held, escalates nothing
+                held[hid] = team
+                self._condition_waits.append({"handover": hid, **w})
+                continue
+            if dry:
+                continue
+            changed = True
+            del rec["wait"]
+            if outcome == "dropped":
+                self.log.write("wait_dropped", handover=hid, team=team, condition=text, reason=detail)
+            elif outcome == "wrong":
+                self.log.write("wait_went_wrong", handover=hid, team=team, condition=text, detail=detail)
+                self.problem(f"{hid} ({team}): wait went wrong: {text}: {detail}; escalated")
+                self.escalate(hid, team, f"wait went wrong: {text}: {detail}", phase=w.get("phase"))
+            else:
+                self.log.write("wait_lifted", handover=hid, team=team, condition=text,
+                               **({"reason": "returned"} if outcome == "returned" else {}))
+                self.out(f"{stamp()}  {hid} ({team}): "
+                         + (f"{detail}; selectable again" if outcome == "returned"
+                            else f"{text} holds; selectable again"))
+        if changed:
+            self.state.save()
+        return held
+
     def delegating_team(self, hid: str, inboxes: dict | None = None) -> str | None:
         """The team in whose inbox the item is to act (from the inboxes `holds` read)."""
         inboxes = (self._fetched or ({}, {}))[0] if inboxes is None else inboxes
@@ -2576,6 +2684,7 @@ class Dispatcher:
         if r.outcome in ("usage_limit", "interrupted"):  # no verdict to judge: the check runs again
             g.checked_at = checked
             return None
+        g.check_ended = now_ts()  # lifts the `goal check` waits (session-wait-holds-item D2)
         verdict = parse_goal_verdict(r)
         if verdict is None:
             self.log.write("goal_verdict_invalid", team=team, session=r.session_id, outcome=r.outcome,
@@ -3307,6 +3416,11 @@ class Dispatcher:
                 return 0
 
 
+def local_now() -> dt.datetime:
+    """The dispatcher's local time, naive, as a time wait compares it (session-wait-holds-item A2)."""
+    return dt.datetime.now()
+
+
 def waits_text(waits: list[dict]) -> str:
     """`H (team, state)`; a wait found through a delegation named on the item: `H (delegated, team, state)` (D5)."""
     return ", ".join(f"{w['handover']} ({'delegated, ' if w.get('via') == 'delegated' else ''}{w['team']}, "
@@ -3597,6 +3711,22 @@ def sender_hold_lines(d: "Dispatcher") -> list[str]:
             for hid, asked in d._sender_waits.items() for w in asked]
 
 
+def condition_wait_lines(found: list[dict]) -> list[str]:
+    """dry-run and `status`: the items held by a wait their session reported (session-wait-holds-item D8)."""
+    return [f"Held (waits for a condition): {w['handover']} ({w.get('team')}) waits for {w.get('condition')} since "
+            f"{w.get('since')}" for w in found]
+
+
+def condition_wait_status(cfg: config_mod.Config) -> list[str]:
+    """`status`: the stored waits, from the state file; the same text as `dry-run`."""
+    try:
+        data = json.loads((cfg.run_dir / "state.json").read_text(encoding="utf-8"))
+        return condition_wait_lines([{"handover": hid, **rec["wait"]} for hid, rec in
+                                     (data.get("handovers") or {}).items() if isinstance(rec.get("wait"), dict)])
+    except (OSError, ValueError, TypeError, AttributeError):
+        return []
+
+
 def review_lines(d: "Dispatcher") -> list[str]:
     """dry-run: the review cycle (reviewer-team-kind R10): the reviewed teams and the tasks waiting for a verdict."""
     # the `Review:` lines and the no-focus warnings are in the start summary above
@@ -3697,8 +3827,9 @@ def end_line(team: str, phase: str, step: str | None, r: SessionResult, handover
     outcome = r.outcome + (f", {cause}" if cause else "")
     n = r.unescalated_denials
     note = f"; {n} permission denial{'' if n == 1 else 's'}, not escalated" if n else ""
+    held = f"; held: waits for {r.wait['condition']}" if r.wait else ""
     return (f"{stamp()}  " + f" {sym('·')} ".join(step_parts(team, phase, step) + ([handover] if handover else []))
-            + f" {sym('→')} {outcome} ({duration_text(r.duration_s)}{note})")
+            + f" {sym('→')} {outcome} ({duration_text(r.duration_s)}{note}){held}")
 
 
 def error_cause(r: SessionResult) -> str:
@@ -4137,6 +4268,8 @@ def status(config_arg: str | None) -> int:
             print(line)
         for line in result_hold_status(cfg):
             print(line)
+        for line in condition_wait_status(cfg):
+            print(line)
         for line in sender_hold_status(cfg):
             print(line)
         for line in review_gate_status(cfg):
@@ -4216,6 +4349,8 @@ def dry_run(d: Dispatcher) -> int:
     d._sent_scan = scan[0]
     cands = [c for c in d.plan(held, dry=True) if c.handover not in escalating]
     for line in sender_hold_lines(d):
+        print(line)
+    for line in condition_wait_lines(d._condition_waits):
         print(line)
     for line in review_lines(d):
         print(line)
@@ -4341,6 +4476,8 @@ def plan_run(d: Dispatcher, steps: int, goal: GoalRun | None, max_sessions: int 
                   if (item := d.waiting_item(w))}  # escalated by the next loop before selection, as in dry_run
     teams, inboxes, shows, held = d.snapshot(d.holds(scan))
     d._sent_scan = scan[0]
+    d.condition_waits(inboxes, shows, dry=True)  # read only (session-wait-holds-item D8)
+    cond_waits = {w["handover"]: w for w in d._condition_waits}
     gates = sel.review_gates(teams, d.cfg.review_map(), inboxes, shows, scan[0], d.state.records)
     paused, work = None, frozenset()
     if goal:  # the goal run's paused and goal work, read only (goal-run-keeps-paused-work-paused D6)
@@ -4351,7 +4488,7 @@ def plan_run(d: Dispatcher, steps: int, goal: GoalRun | None, max_sessions: int 
     f = forecast.simulate(teams, inboxes, shows, d.state.records, held, steps, now_ts(), goal=goal is not None,
                           idle_ask=d.cfg.idle_ask, product=d.product_team(), skip=escalating,
                           phases=d.cfg.team_phases(), paused=paused, goal_work=work,
-                          reviews=d.cfg.review_map(), gates=gates)
+                          reviews=d.cfg.review_map(), gates=gates, waits=cond_waits)
     limit = (max_sessions or d.cfg.goal_max_sessions) if goal else None
     for n, s in enumerate(f.steps, 1):
         phase = s.phase + (" (resume)" if s.resume else "")

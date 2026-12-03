@@ -139,3 +139,10 @@ New record key `wait`; old state files have none, so nothing to migrate. Rollbac
 - A5. A session ending with an invalid wait counts exactly as without the line (progress or no progress).
 - A6. The wait line is honoured only on a `finished` session outcome; error, interrupted, usage-limit and
   owner-wait outcomes keep their current handling.
+- A7 (apply). An awaited handover that the hub no longer knows during a wait (`ho show` exit 2 after the wait was
+  stored) goes wrong ("the hub no longer knows it") instead of holding forever; other failing calls keep the wait.
+- A8 (apply). A `BLOCKED: owner` line anywhere in the final result makes the dispatcher ignore the wait line, in every
+  phase (run log `wait_ignored`); a condition already true at the end of the session is logged as `wait_already_met`
+  and the session counts as usual.
+- A9 (apply). The goal check end time is a new `GoalRun.check_ended` (UTC), set when a goal check session ends with
+  any outcome other than usage limit or interrupted; it is not written to `goal.json`.

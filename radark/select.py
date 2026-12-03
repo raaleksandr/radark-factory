@@ -376,7 +376,7 @@ def candidates(teams: list[tuple[str, str]], inboxes: dict[str, dict], shows: di
                records: dict[str, dict], held: dict[str, list] | None = None,
                phases: dict[str, tuple[str, ...]] | None = None, skip=None,
                skipped: list[Candidate] | None = None, reviews: dict[str, list[str]] | None = None,
-               gates: dict[str, list] | None = None) -> list[Candidate]:
+               gates: dict[str, list] | None = None, waits: dict[str, str] | None = None) -> list[Candidate]:
     """teams: (id, kind) in configuration order; inboxes: team -> `ho inbox --json`;
     phases: team -> the work phases of its workflow profile (default: propose, apply, archive); a team without an
     archive phase gets no archive candidate (workflow-profiles D6);
@@ -385,8 +385,12 @@ def candidates(teams: list[tuple[str, str]], inboxes: dict[str, dict], shows: di
     by the sender releases a held item for one session per return (no-loop N1), and a cut session resumes once;
     skip: handover IDs paused in a goal run, which yield no candidate of any kind (paused-work D3); the candidates
     they would have yielded are appended to `skipped` when given;
-    reviews: reviewed team -> its reviewer teams; gates: `review_gates` (reviewer-team-kind R6, R7)."""
+    reviews: reviewed team -> its reviewer teams; gates: `review_gates` (reviewer-team-kind R6, R7);
+    waits: handover ID -> the team held by a wait its session reported, which gets no candidate of any kind for that
+    item; other teams' candidates on it are kept (session-wait-holds-item D4)."""
     found = _candidates(teams, inboxes, shows, records, held, phases, reviews or {}, gates or {})
+    if waits:
+        found = [c for c in found if waits.get(c.handover) != c.team]
     if not skip:
         return found
     if skipped is not None:

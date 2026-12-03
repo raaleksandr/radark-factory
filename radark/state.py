@@ -127,6 +127,7 @@ class GoalRun:
     product_goal_work: list = field(default_factory=list)  # the latest valid verdict's `goal_work` list
     goal_work_ended: str | None = None  # UTC time a goal-work session last ended
     checked_at: str | None = None  # UTC time the last goal check started
+    check_ended: str | None = None  # UTC time the last goal check session ended (session-wait-holds-item D2)
     paused: dict = field(default_factory=dict)  # handover ID -> source, as last computed (goal.json)
     goal_work: list = field(default_factory=list)  # goal-work handover IDs, as last computed (goal.json)
     noticed: set = field(default_factory=set)  # skipped items whose console line is shown

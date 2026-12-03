@@ -76,6 +76,7 @@ class SessionResult:
     unescalated_by: str = "phase_complete"  # or "decision_request": why they were not escalated (RB-049 D1, D3)
     extensions_used: int = 0  # limit-check extensions granted before the last deadline (wrap-up W3)
     isolated: bool = True  # False: no job object / process group, only the process tree is ended (parallel D5)
+    wait: dict | None = None  # a valid wait the session reported that does not hold yet (session-wait-holds-item D3)
     owner_hard: bool = False  # stopped by a wrap-up on demand before the text reached it: resume it (owner D5)
 
     def markers_of(self, event: str) -> list[dict]:

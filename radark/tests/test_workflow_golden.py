@@ -93,8 +93,15 @@ def test_openspec_prompts_unchanged():
     note = "\n\n" + prompts.decision_note(H)
     # likewise the core-owned delegation note of apply and act (delegated-work-holds-item D6)
     delegate = "\n\n" + prompts.delegate_note(H)
+    # likewise the core-owned wait note of apply, act and review (session-wait-holds-item D7)
+    wait = "\n\n" + prompts.WAIT_NOTE
     for key in golden:
         text = now[key]
+        if key.startswith(("phase/apply", "phase/act", "phase/review")):
+            assert text.count(wait) == 1, key
+        elif key.startswith(("phase/propose", "phase/archive")):
+            assert wait not in text, key
+        text = text.replace(wait, "")
         if key.startswith(("phase/apply", "phase/act")):
             assert text.count(delegate) == 1, key
         elif key.startswith(("phase/propose", "phase/review", "phase/archive")):
