@@ -691,9 +691,43 @@ runs no session until you answer. A session that completed its phase is handled 
 says.
 
 With `idle_ask = true`, an idle verdict `none` that lists backlog items waiting for the owner sends one escalation
-handover from the product team; the product team sees your answer the next time it is asked for work. A later
-`none` that names the same set of items sends nothing (run log `idle_escalation_skipped`); a different set sends a
-new escalation (the previous one stays open).
+handover from the product team; the product team sees your answer the next time it is asked for work.
+
+**One open owner question per item.** An *open owner question* of a team is a handover it sent to the owner that is
+open and whose owner part is not finished (not answered, declined, done or, for `ack`, acknowledged), whatever
+created it. The idle-ask and goal-check prompts list the product team's open owner questions (ID, title, local
+creation time, "still unanswered") with the rule: do not open a new owner handover about something already asked
+there; with genuinely new information, `ho comment` the open one. An idle verdict item may name the question it is
+already asked in as `asked_in`. Whether two things are about the *same item* is decided by their **item keys**,
+with no hub field needed:
+
+- keys are backlog IDs (letters and digits, a hyphen, digits, such as `RB-7`; compared without case; never a
+  handover ID) and handover IDs;
+- an open owner question's keys: its own ID, the IDs in its title, its refs, its backlog-ID tags and, for a
+  dispatcher idle escalation, the backlog IDs of each listed item;
+- an idle verdict item's keys: the IDs in its text and its `asked_in`;
+- a new owner handover's keys: the IDs in its title, its refs, its backlog-ID tags and the handover IDs in its body
+  (backlog IDs in a body are context, not keys);
+- two match when their keys intersect; when one side has no key, when their texts are equal after case folding and
+  collapsing everything but letters and digits to one space. With several matches the oldest question counts.
+
+Example: `product` has an open question to `owner` titled `RB-7: choose the store price`. An idle verdict `none`
+naming `RB-7 publication` and `RB-9 terms` sends one escalation with only `RB-9 terms`; its body names the open
+question for `RB-7` (run log `escalation_sent` with `open`). When every item is covered, nothing is sent: the console
+reads `idle: waiting: <ID> closed - every owner item is already asked there` and the run log gets
+`idle_escalation_skipped` with `open` (item → question) and `waiting`. The re-ask by time keeps running (regular
+tasks can come due), but it never re-escalates a covered item; once the owner answers or the question is closed,
+the item can be escalated again. If the product team's handovers cannot be read, the older rule applies: a `none`
+that names the same set of items as the last idle escalation sends nothing.
+
+After an idle ask or a goal check, an owner handover the session created (new in the team's sent list) that is about
+the same item as an open owner question the team had before the session is **folded**: the dispatcher comments its
+ID, title and body on the open one and then closes it (`ho close --force`), both as the team, with the console line
+`owner question <new> is about the same item as open <open>: folded into it` (run log `owner_duplicate_folded`).
+If the comment fails, the new handover is kept (`owner_duplicate_kept`, a problem line); likewise if the close fails
+after the comment (`commented: true`). Owner handovers about other items, those of work sessions, the dispatcher's
+own escalations and other teams' handovers are not touched. `dry-run` lists the open owner questions the next idle
+ask would name.
 
 **A team that is not set up.** Before every new step the dispatcher looks at the open handovers its teams have
 sent (`ho list --from <team> --status all`). One addressed to a hub team that is neither in `[[teams]]` nor the
@@ -1288,7 +1322,7 @@ then `product review`; with two reviewers `app apply (finished; qa, security rev
   item (`handed_over`) or answers `none`. Escalated and stalled items are listed in the prompt (handover, team,
   kind, reason) with the instruction to pick ready work that does not depend on them; `none` is right only when
   every ready item waits for the owner or depends on a blocked item. Verdict (`--json-schema`):
-  `{verdict: handed_over | did_regular | none, reason, waiting_for_owner: [{item, why}]}`.
+  `{verdict: handed_over | did_regular | none, reason, waiting_for_owner: [{item, why, asked_in?}]}`.
   When it is asked: on new hub activity since the last ask; at once after `did_regular`, unless the last
   3 asks all returned `did_regular` (run log `idle_regular_limit`; then it waits as after `none`; a work session
   resets the count); and after `idle_reask_minutes` (default 60; 0 = only on hub activity) of awake time since the
@@ -1296,7 +1330,8 @@ then `product review`; with two reviewers `app apply (finished; qa, security rev
   An interrupted idle ask runs again. Console after the verdict: `idle: none - <reason>; next ask on hub activity
   or ~10:26` (an estimate: a sleep moves it; also stored as `meta.idle_reask_at`), `idle: did_regular - <reason>;
   next ask now`. `dry-run` says when the next idle ask would come (now, `next idle re-ask ~HH:MM if the computer
-  stays awake, or on hub activity`, or only on hub activity) and prints the idle prompt with its no-goal notice.
+  stays awake, or on hub activity`, or only on hub activity), the open owner questions it would name and the idle
+  prompt with its no-goal notice. Owner-waiting items: see *One open owner question per item*.
 
 ## Migrating from harness.toml / .harness/
 
@@ -1353,7 +1388,7 @@ checks_used), `limit_check` (team, check_team, handover, session, check_session,
 `wait_ended` (handover, team, handovers), `waiting_for_sender` (handover, team, sender, since, configured; when a worker's decision request starts a hold), `sender_answered` (handover, team, sender, action), `usage_limit`
 (window, resets_at — or backoff_minutes for the fallback), `usage_threshold` (team, handover, window, utilization,
 resets_at), `usage_wait` (window, utilization, resets_at, until, minutes, cause `threshold | limit_hit`; once per
-wait), `usage_resume` (window, cause), `keep_awake_setting` (mode `on | until | range`, text, until, start, end), `keep_awake` (on, at), `idle_ask` (team, cause `hub | retry | regular | time`, blocked), `idle_verdict`, `idle_verdict_invalid`, `idle_regular_limit` (team, streak), `idle_escalation_skipped` (team, items), `ended_goal_notice` (team, key, session, outcome, counted), `goal_start` (path, goal, hash,
+wait), `usage_resume` (window, cause), `keep_awake_setting` (mode `on | until | range`, text, until, start, end), `keep_awake` (on, at), `idle_ask` (team, cause `hub | retry | regular | time`, blocked), `idle_verdict`, `idle_verdict_invalid`, `idle_regular_limit` (team, streak), `idle_escalation_skipped` (team, items, open, waiting), `owner_duplicate_folded` (team, handover, into, keys, session, step), `owner_duplicate_kept` (the same, commented, error), `ended_goal_notice` (team, key, session, outcome, counted), `goal_start` (path, goal, hash,
 max_sessions, max_hours), `goal_guidance_carried` (path, recovered `stored | hash | unknown`, added_chars),
 `goal_check` (team, guidance_changed, cause `goal_work_done` when goal work is done), `goal_verdict` (status,
 reason, done, left, and `paused` / `goal_work` when given), `goal_paused_skip` (team, handover, phase, reason, source),

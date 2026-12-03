@@ -27,6 +27,7 @@ from . import banner
 from . import config as config_mod
 from . import forecast
 from . import machine as machine_mod
+from . import owner_items
 from . import prompts
 from . import select as sel
 from . import waits as waits_mod
@@ -1928,7 +1929,8 @@ class Dispatcher:
                                      "reason": reason, "question": question, "sent": now_ts(), "answered": False}
         self.state.save()
 
-    def send_to_owner(self, team: str, title: str, body: str, handover: str | None, reason: str) -> str | None:
+    def send_to_owner(self, team: str, title: str, body: str, handover: str | None, reason: str,
+                      **extra) -> str | None:
         """`ho new` an escalation handover to the owner, then `ho sync`. Returns its ID, or None on failure."""
         try:
             hid = self.hub.new(team, self.cfg.owner_team, title, body, tags=["escalation"],
@@ -1938,7 +1940,7 @@ class Dispatcher:
             self.problem(f"could not send the escalation handover to {self.cfg.owner_team}: {exc} "
                          "(the item stays escalated; see `escalations`)")
             return None
-        self.log.write("escalation_sent", team=team, handover=handover, escalation=hid, reason=reason)
+        self.log.write("escalation_sent", team=team, handover=handover, escalation=hid, reason=reason, **extra)
         self.out(f"    escalation handover {hid} sent to {self.cfg.owner_team}")
         self.sync_hub()
         return hid
@@ -2542,14 +2544,18 @@ class Dispatcher:
         self.state.save()
         blocked = self.goal_blocked_items()
         self.log.write("idle_ask", team=team, cause=cause, blocked=[b["handover"] for b in blocked])
-        prompt = prompts.idle_prompt(blocked, self.no_goal_for(team), self.wip()) + self.review_rule(team)
+        before = self.owner_snapshot(team)  # one-owner-question-per-item D3, D5
+        prompt = (prompts.idle_prompt(blocked, self.no_goal_for(team), self.wip(),
+                                      self.owner_questions_text(before, idle=True)) + self.review_rule(team))
         r = self.session(team, prompt, "idle", None, json_schema=prompts.IDLE_SCHEMA)
+        self.fold_owner_duplicates(team, before, "idle ask", "idle")
         if r.outcome == "interrupted":  # asked again when due (sleep-aware D6)
             self.state.meta["last_idle_ask"] = previous
             self._idle_retry = True
             self.state.save()
             return True
         verdict = parse_idle_verdict(r)
+        waiting: list[str] = []
         streak = int(self.state.meta.get("idle_regular_streak") or 0)
         if verdict is not None and verdict["verdict"] == "did_regular":
             streak += 1
@@ -2563,7 +2569,7 @@ class Dispatcher:
         else:
             self.log.write("idle_verdict", team=team, session=r.session_id, **verdict)
             if verdict["verdict"] == "none" and verdict["waiting_for_owner"]:
-                self.idle_escalation(team, verdict)
+                waiting = self.idle_escalation(team, verdict)
         # the escalation handover above is hub activity too: no new idle ask until something else happens
         self.state.meta["last_idle_ask"] = max(self.hub_latest(), self.state.meta["last_idle_ask"])
         limit = verdict is not None and verdict["verdict"] == "did_regular" and streak >= IDLE_REGULAR_LIMIT
@@ -2582,23 +2588,138 @@ class Dispatcher:
                 nxt = "next ask on hub activity" + (f" or ~{clock(at)}" if at is not None else "")
                 if limit:
                     nxt = f"{streak} regular tasks in a row; " + nxt
-            self.out(f"    idle: {verdict['verdict']} - {short_title(verdict['reason'], LINE_WIDTH - 60)}; {nxt}")
+            if waiting:  # every owner item is already asked in an open question (one-owner-question-per-item D4)
+                self.out(f"    idle: waiting: {', '.join(waiting)} - every owner item is already asked there; {nxt}")
+            else:
+                self.out(f"    idle: {verdict['verdict']} - {short_title(verdict['reason'], LINE_WIDTH - 60)}; {nxt}")
         self.state.save()
         return True
 
-    def idle_escalation(self, team: str, verdict: dict) -> None:
-        """One owner escalation per set of owner-waiting items (goal-ends-with-run D5)."""
+    def idle_escalation(self, team: str, verdict: dict) -> list[str]:
+        """Escalate only the owner-waiting items that no open owner question of the team covers
+        (one-owner-question-per-item D4). Returns the wait conditions (`<ID> closed`) when every item is covered
+        and nothing was sent, else an empty list. When the hub cannot be read: one escalation per set of items, as
+        compared with the last idle escalation (goal-ends-with-run D5)."""
         items = sorted(w["item"] for w in verdict["waiting_for_owner"])
-        if items == self.state.meta.get("idle_escalated_items"):
-            self.log.write("idle_escalation_skipped", team=team, items=items)
-            self.out(f"    idle: the same {len(items)} item{'s' if len(items) > 1 else ''} already wait for the "
-                     "owner; no new escalation")
-            return
-        n = len(items)
+        questions = self.open_owner_questions(team)
+        if questions is None:
+            if items == self.state.meta.get("idle_escalated_items"):
+                self.log.write("idle_escalation_skipped", team=team, items=items)
+                self.out(f"    idle: the same {len(items)} item{'s' if len(items) > 1 else ''} already wait for the "
+                         "owner; no new escalation")
+                return []
+            uncovered, covered = verdict["waiting_for_owner"], []
+        else:
+            covered, uncovered = [], []
+            for w in verdict["waiting_for_owner"]:
+                q = owner_items.item_covering(w, questions)
+                (covered if q else uncovered).append((w, q) if q else w)
+        open_map = {w["item"]: q["id"] for w, q in covered}
+        if not uncovered:
+            ids = list(dict.fromkeys(q["id"] for _, q in covered))
+            waiting = [waits_mod.Condition("handover", handover=hid, state="closed").text() for hid in ids]
+            self.log.write("idle_escalation_skipped", team=team, items=items, open=open_map, waiting=waiting)
+            self.state.meta["idle_escalated_items"] = items
+            return waiting
+        n = len(uncovered)
         sent = self.send_to_owner(team, f"{team}: {n} backlog item{'s' if n > 1 else ''} wait for the owner",
-                                  prompts.idle_escalation_body(team, verdict), None, "idle: none")
+                                  prompts.idle_escalation_body(team, {**verdict, "waiting_for_owner": uncovered},
+                                                               [(w["item"], q["id"]) for w, q in covered]),
+                                  None, "idle: none", **({"open": open_map} if covered else {}))
         if sent:
             self.state.meta["idle_escalated_items"] = items
+        return []
+
+    # ---- one open owner question per item (one-owner-question-per-item)
+
+    def open_owner_questions(self, team: str) -> list[dict] | None:
+        """The team's open owner questions (D1): sent to the owner team, open, the owner's part not finished; each
+        with `keys` and `texts` (D2). None when `ho list` fails (a problem line); a failed `ho show` keeps the
+        question with the keys of its summary."""
+        try:
+            sent = self.hub.sent_by(team)
+        except HoError as exc:
+            self.problem(f"ho list --from {team} failed: {exc}")
+            return None
+        return self._owner_questions(sent)
+
+    def _owner_questions(self, sent: list[dict]) -> list[dict]:
+        owner, out = self.cfg.owner_team, []
+        for h in sent:
+            if h.get("status") != "open" or owner not in (h.get("to") or []):
+                continue
+            if sel.part_finished(h.get("expects"), (h.get("recipients") or {}).get(owner, "pending")):
+                continue
+            try:
+                body = self.hub.show(h["id"]).get("body")
+            except HoError:
+                body = None
+            keys, texts = owner_items.question_keys(h, body)
+            out.append({"id": h["id"], "title": h.get("title") or "", "created": h.get("created") or "",
+                        "keys": keys, "texts": texts})
+        return sorted(out, key=lambda q: q["created"])
+
+    def owner_snapshot(self, team: str) -> dict | None:
+        """Before an idle ask or goal check: the IDs the team has sent and its open owner questions (D5, A3);
+        None when `ho list` fails (no block in the prompt, no guard after the session)."""
+        try:
+            sent = self.hub.sent_by(team)
+        except HoError as exc:
+            self.problem(f"ho list --from {team} failed: {exc}")
+            return None
+        return {"ids": {h.get("id") for h in sent}, "questions": self._owner_questions(sent)}
+
+    def owner_questions_text(self, snap: dict | None, idle: bool = False) -> str:
+        if not snap:
+            return ""
+        return prompts.open_owner_questions_block(
+            [{"id": q["id"], "title": q["title"], "created": local_time(q["created"])} for q in snap["questions"]],
+            self.cfg.owner_team, idle=idle)
+
+    def fold_owner_duplicates(self, team: str, snap: dict | None, session: str, step: str) -> None:
+        """Fold every owner handover the session created that is about the same item as an open owner question of
+        the snapshot: comment on the open one, then close the duplicate, both as the team (D5)."""
+        if not snap or not snap["questions"]:
+            return
+        try:
+            sent = self.hub.sent_by(team)
+        except HoError as exc:
+            self.problem(f"ho list --from {team} failed: {exc}")
+            return
+        new = [h for h in sent if h.get("id") not in snap["ids"] and self.cfg.owner_team in (h.get("to") or [])
+               and h.get("status") != "closed"  # the dispatcher's own escalations and team decisions are not folded
+               and not {"escalation", "team-decision"} & set(h.get("tags") or [])]
+        for h in sorted(new, key=lambda h: h.get("created") or ""):
+            hid = h["id"]
+            try:
+                body = self.hub.show(hid, team=team).get("body") or ""
+            except HoError:
+                body = ""
+            q = owner_items.new_covering(h, body, snap["questions"])
+            if q is None:
+                continue
+            keys = owner_items.shared(owner_items.new_handover_keys(h, body), q["keys"]) or ["same title"]
+            info = dict(team=team, handover=hid, into=q["id"], keys=keys, session=session, step=step)
+            text = (f"Folded from {hid} \"{h.get('title') or ''}\" (created by the {session} session; same item: "
+                    f"{', '.join(keys)}):\n\n" + "\n".join("> " + line for line in (body.rstrip() or "(no body)")
+                                                            .splitlines()) + "\n")
+            try:
+                self.hub.comment(q["id"], team, text)
+            except HoError as exc:
+                self.log.write("owner_duplicate_kept", **info, commented=False, error=str(exc))
+                self.problem(f"owner question {hid} is about the same item as open {q['id']}, but the comment "
+                             f"failed: {exc}; kept")
+                continue
+            try:
+                self.hub.close(hid, team, f"Duplicate of {q['id']}: folded into it by the dispatcher; answer there.",
+                               force=True)
+            except HoError as exc:
+                self.log.write("owner_duplicate_kept", **info, commented=True, error=str(exc))
+                self.problem(f"owner question {hid} was folded into open {q['id']}, but closing it failed: {exc}; "
+                             "kept")
+                continue
+            self.log.write("owner_duplicate_folded", **info)
+            self.out(f"    owner question {hid} is about the same item as open {q['id']}: folded into it")
 
     def hub_latest(self) -> str:
         times = []
@@ -3105,12 +3226,16 @@ class Dispatcher:
         wrong = list(g.wrong_pending)
         checked, g.checked_at = g.checked_at, now_ts()
         reviews = prompts.goal_reviews_block(self.goal_open_reviews())  # early-close D6
+        snap = self.owner_snapshot(team)  # one-owner-question-per-item D3, D5
         r = self.session(team, prompts.goal_check_prompt(self.goal_for(team), notice, self.wip(),
                                                          workflow.finished_words(self.cfg.profiles_in_use()),
                                                          self.goal_pauses_text(), opening=opening,
-                                                         reviews=reviews) + self.review_rule(team),
+                                                         reviews=reviews,
+                                                         owner_questions=self.owner_questions_text(snap))
+                         + self.review_rule(team),
                          "goal", None,
                          json_schema=prompts.GOAL_SCHEMA)
+        self.fold_owner_duplicates(team, snap, "goal check", "goal")
         if r.outcome in ("usage_limit", "interrupted"):  # no verdict to judge: the check runs again
             g.checked_at = checked
             return None
@@ -3939,6 +4064,14 @@ def local_iso(ts: float | None) -> str | None:
     return None if ts is None else dt.datetime.fromtimestamp(ts).isoformat(timespec="minutes")
 
 
+def local_time(text: str | None) -> str:
+    """`YYYY-MM-DD HH:MM` local time of a hub timestamp; the text itself when it does not parse."""
+    try:
+        return local_iso(iso_ts(text)).replace("T", " ")
+    except (TypeError, ValueError, AttributeError):
+        return text or "?"
+
+
 def hhmm(ts: float) -> str:
     return dt.datetime.fromtimestamp(ts).strftime("%H:%M")
 
@@ -4440,7 +4573,9 @@ def parse_idle_verdict(r: SessionResult) -> dict | None:
                for w in waiting):
         return None
     return {"verdict": data["verdict"], "reason": data["reason"],
-            "waiting_for_owner": [{"item": w["item"], "why": w["why"]} for w in waiting]}
+            "waiting_for_owner": [{"item": w["item"], "why": w["why"]}
+                                  | ({"asked_in": w["asked_in"].strip()} if isinstance(w.get("asked_in"), str)
+                                     and w["asked_in"].strip() else {}) for w in waiting]}
 
 
 def parse_limit_verdict(r: SessionResult) -> dict | None:
@@ -4936,10 +5071,17 @@ def idle_dry_run(d: Dispatcher) -> list[str]:
                 f"after {d.cfg.idle_reask_minutes} awake minutes without hub activity, or on hub activity")
     else:
         when = "on hub activity only (`idle_reask_minutes = 0`)"
+    snap = d.owner_snapshot(team)  # one-owner-question-per-item D6
+    questions = snap["questions"] if snap else []
+    asked = ("Open owner questions the idle ask would name: "
+             + "; ".join(f"{q['id']} \"{short_title(q['title'], 60)}\"" for q in questions) + "."
+             if questions else f"No open owner question of {team} to name.")
     return [f"Idle ask is enabled: {team} would be asked for the next work {when}. A verdict `none` with items "
-            f"waiting for the owner would send one escalation handover to `{owner}`, unless the last idle escalation "
-            f"named the same items; `did_regular` asks again at once, at most {IDLE_REGULAR_LIMIT} times in a row.",
-            "Idle prompt:\n" + prompts.idle_prompt(d.goal_blocked_items(), d.no_goal_for(team))]
+            f"waiting for the owner would send one escalation handover to `{owner}` with the items that no open "
+            f"owner question of {team} already asks; `did_regular` asks again at once, at most {IDLE_REGULAR_LIMIT} "
+            "times in a row.", asked,
+            "Idle prompt:\n" + prompts.idle_prompt(d.goal_blocked_items(), d.no_goal_for(team), None,
+                                                   d.owner_questions_text(snap, idle=True))]
 
 
 PLAN_ASSUMES = ("Assumes: reviews accept the work; no question escalates or goes to triage; no permission is denied; "

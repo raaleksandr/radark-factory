@@ -632,9 +632,28 @@ def work_in_progress(running: list[dict] | None) -> str:
             "do not report them as stalled.\n\n")
 
 
-def idle_prompt(blocked: list[dict] | None = None, notice: str | None = None, running: list[dict] | None = None) -> str:
+def open_owner_questions_block(questions: list[dict], owner: str = "owner", idle: bool = False) -> str:
+    """The team's open owner questions and the rule not to ask them again (one-owner-question-per-item D3); empty
+    when there is none. questions: [{id, title, created (local time)}]; `idle`: the idle ask, which also asks for
+    `asked_in`."""
+    if not questions:
+        return ""
+    lines = [f"- {q['id']} \"{' '.join(str(q.get('title') or '').split())}\" (created {q.get('created') or '?'})"
+             for q in questions]
+    return (
+        f"Open questions to the owner (`{owner}`) from your team, still unanswered:\n" + "\n".join(lines) + "\n"
+        f"Do not open a new handover to `{owner}` about something already asked there; if you have genuinely new "
+        "information about it, add it with `ho comment <ID> -m \"...\"`."
+        + (" In `waiting_for_owner`, give the open handover an item is already asked in as `asked_in`." if idle
+           else "") + "\n\n"
+    )
+
+
+def idle_prompt(blocked: list[dict] | None = None, notice: str | None = None, running: list[dict] | None = None,
+                owner_questions: str = "") -> str:
     """The idle ask: the product team's whole choice of the next work (goal-ends-with-run D0, D3); `notice`: the
-    no-goal block of a run without a goal (D1, D2); `running`: sessions working now (parallel-sessions D3)."""
+    no-goal block of a run without a goal (D1, D2); `running`: sessions working now (parallel-sessions D3);
+    `owner_questions`: the `open_owner_questions_block` (one-owner-question-per-item D3)."""
     return (
         _HUB + work_in_progress(running)
         + "The other teams have no work waiting. Choose the next work by your team's usual task-choice rule (the "
@@ -645,7 +664,7 @@ def idle_prompt(blocked: list[dict] | None = None, notice: str | None = None, ru
         "be asked again right after it. Otherwise, is there a backlog task that a technical team can do fully without "
         "a human (preferred), or at least partly? If so, hand the best one over through the hub as you normally "
         "would. If none should be started now, answer `none` and change nothing.\n\n"
-        + blocked_section(blocked or []) +
+        + blocked_section(blocked or []) + owner_questions +
         "Hand over exactly one backlog item per handover, the smallest useful piece. Bundle items only when "
         "they are strongly linked (one cannot be done or accepted without the other) or there is a strong "
         "reason to do them together; then state that reason in the handover. Do not hand over the rest of the "
@@ -670,7 +689,8 @@ IDLE_SCHEMA = {
             "type": "array",
             "items": {
                 "type": "object",
-                "properties": {"item": {"type": "string"}, "why": {"type": "string"}},
+                "properties": {"item": {"type": "string"}, "why": {"type": "string"},
+                               "asked_in": {"type": "string"}},  # optional (one-owner-question-per-item D3)
                 "required": ["item", "why"],
                 "additionalProperties": False,
             },
@@ -907,14 +927,15 @@ OPENING_CHECK = ("This is the first goal check of this run: before any work star
 
 def goal_check_prompt(goal: str, notice: str = "", running: list[dict] | None = None,
                       finished: str = "closed handovers, archived OpenSpec changes", pauses: str = "",
-                      opening: bool = False, reviews: str = "") -> str:
+                      opening: bool = False, reviews: str = "", owner_questions: str = "") -> str:
     """`finished`: the finished work of the profiles in use (`workflow.finished_words`, workflow-profiles D8);
     `pauses`: the `paused_block` of the run (paused-work D7); `opening`: the run's first goal check, before any work
-    (goal-ordering-holds-and-lifts D1); `reviews`: the `goal_reviews_block` (early-close-waits-for-review D6)."""
+    (goal-ordering-holds-and-lifts D1); `reviews`: the `goal_reviews_block` (early-close-waits-for-review D6);
+    `owner_questions`: the `open_owner_questions_block` (one-owner-question-per-item D3)."""
     return _with_rule(
         _HUB + ("Goal check: the owner started a goal run.\n\n" + OPENING_CHECK if opening else
                 "Goal check: the owner started a goal run, and no team has work waiting now.\n\n")
-        + work_in_progress(running) + notice + pauses + reviews
+        + work_in_progress(running) + notice + pauses + reviews + owner_questions
         + "Compare the goal below with the hub (your handovers and their results), the backlog and what the "
         f"teams have finished so far ({finished}). " + GOAL_ONLY_THIS_RUN + " Then:\n"
         "- if goal work is left that a team can do without the owner, hand over the next piece through the hub "
@@ -1083,10 +1104,15 @@ def unconfigured_body(w: dict, *, config: str, item: str | None, session: str | 
     return "\n".join(lines) + "\n"
 
 
-def idle_escalation_body(team: str, verdict: dict) -> str:
+def idle_escalation_body(team: str, verdict: dict, asked: list[tuple[str, str]] = ()) -> str:
+    """`asked`: (item, open owner question) of the items already asked and still open
+    (one-owner-question-per-item D4); they are named apart, not asked again."""
     lines = [f"Team `{team}` found no backlog item that can start without you.", "",
              f"Reason: {verdict['reason']}", "", "## Waiting for your decision", ""]
     lines += [f"- {w['item']}: {w['why']}" for w in verdict["waiting_for_owner"]]
+    if asked:
+        lines += ["", "## Already asked", ""]
+        lines += [f"Already asked and still open: {item} in {hid}" for item, hid in asked]
     lines += ["", "Answer with `ho respond <this ID> -m \"...\"` (as team `owner`); the product team sees it "
               "the next time it is asked for work. Or hand a decision over directly with `ho new`."]
     return "\n".join(lines) + "\n"

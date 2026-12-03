@@ -132,6 +132,10 @@ Title, refs, tags and body suffice; the engine-side behaviour must work without 
 - **A4** With `parallel_sessions > 1` the product team still runs one session at a time, so handovers new in its
   sent list during an idle ask or goal check come from that session.
 
+- **A5** The guard skips handovers tagged `escalation` or `team-decision`: those are created by the dispatcher
+  (escalations, product-triage team decisions), not by the session, even when they appear in the team's sent list
+  during the session.
+
 ## Risks
 
 - A false match folds a genuinely new question into an older open one: mitigated by the conservative rule (IDs or
