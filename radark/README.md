@@ -353,20 +353,18 @@ once every recipient is finished, or a note that the handover waits for an autho
 review → closed, archive → archived. Each assumed outcome is the newest hub activity. Like `dry-run` it takes no
 lock and writes nothing: no hub, state, `goal.json`, `runs.jsonl` or `console.log`. Pass the same `--goal` and
 `--max-sessions` you will `run` with: with `--goal` an empty hub ends in a goal check, without it in the idle state;
-`--max-sessions` (goal runs only; default `[goal] max_sessions`) marks the step after which the run would end. It stops
+`--max-sessions` (goal runs only; default `[goal] max_sessions`; refused with exit code 2 without `--goal`) marks the
+step after which the run would end, when that step is among the predicted ones: a goal plan predicts only its opening
+goal check, which counts as a session, so the line appears for a limit of 1 only. It stops
 early, and says why, at a goal check, at the idle state, or when the first step is a resume with the owner's answer or
 a goal check for guidance the product team has not received. Every output ends with what it cannot know: returns,
 escalations and triage, permission denials, failing checks, new handovers a session sends, a goal check's verdict.
 
 ```
 Plan (if every step succeeds):
-  1. backend                 apply    HO-20261026-tu78  Deploy the cache layer to production now, with the new …
-  2. product  review   HO-20261026-tu78  Deploy the cache layer to production now, with the new …
-  --max-sessions 2 ends the run here
-  3. backend                 archive  HO-20261026-tu78  Deploy the cache layer to production now, with the new …
-  4. app          archive  HO-20261025-pq34  BL-102 Cache layer
-  5. product  goal check
-Stops: the next steps depend on the goal check's verdict.
+  1. product      goal check
+  --max-sessions 1 ends the run here
+Stops: every goal run opens with a goal check of the product team; the next steps depend on its verdict.
 Assumes: reviews accept the work; no question escalates or goes to triage; no permission is denied; checks pass; …
 ```
 

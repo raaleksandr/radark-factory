@@ -308,6 +308,51 @@ def test_plan_without_a_goal_ends_idle_and_refuses_max_sessions(env, capsys):
     assert main(["--config", str(env.config_path), "plan", "--max-sessions", "2"]) == 2
 
 
+def goal_plan_lines(env, capsys, *extra):
+    """A goal plan's output lines and its opening goal-check line; asserts the plan wrote nothing."""
+    from radark.__main__ import main
+    plan_hub(env)
+    goal = goal_files(env)
+    before = files(env)
+    assert main(["--config", str(env.config_path), "plan", "--goal", str(goal), *extra]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    run = env.root / "run"
+    assert files(env) == before and env.claude_calls() == []
+    assert not any((run / n).exists() for n in ("runs.jsonl", "console.log", "lock"))
+    (check,) = [x for x in lines if x.startswith("  1.")]
+    assert check.split()[1:] == ["product", "goal", "check"]
+    return lines, lines.index(check)
+
+
+def test_plan_marks_a_session_limit_of_one_after_the_goal_check(env, capsys):
+    lines, i = goal_plan_lines(env, capsys, "--max-sessions", "1")  # plan-session-limit-marker D1
+    assert lines[i + 1] == "  --max-sessions 1 ends the run here"
+    assert i + 1 < next(n for n, x in enumerate(lines) if x.startswith("Stops:"))
+
+
+def test_plan_has_no_marker_when_the_limit_is_beyond_the_goal_check(env, capsys):
+    lines, _ = goal_plan_lines(env, capsys, "--max-sessions", "2")
+    assert not any("ends the run here" in x for x in lines)
+
+
+def test_plan_marks_a_configured_session_limit_of_one(env, capsys):
+    from radark.tests.conftest import write_config
+    write_config(env.root, extra="[goal]\nmax_sessions = 1\n")  # A2: the default counts like the flag
+    lines, i = goal_plan_lines(env, capsys)
+    assert lines[i + 1] == "  --max-sessions 1 ends the run here"
+
+
+def test_plan_refuses_max_sessions_without_a_goal(env, capsys):
+    from radark.__main__ import main
+    plan_hub(env)
+    before = files(env)
+    assert main(["--config", str(env.config_path), "plan", "--max-sessions", "2"]) == 2  # D3
+    out, err = capsys.readouterr()
+    assert "--max-sessions needs --goal" in err
+    assert not any(x.startswith("  1.") for x in out.splitlines()) and "Plan (if every step succeeds):" not in out
+    assert files(env) == before and not (env.root / "run" / "runs.jsonl").exists()
+
+
 def test_first_plan_step_is_what_dry_run_would_start(env, capsys):
     from radark.__main__ import main
     plan_hub(env)

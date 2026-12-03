@@ -5112,6 +5112,8 @@ def plan_run(d: Dispatcher, steps: int, goal: GoalRun | None, max_sessions: int 
                  f"{link['handover']}; the next steps depend on that session")
     if first:
         print(plan_line(1, *first[:4]))
+        if goal and (max_sessions or d.cfg.goal_max_sessions) == 1:  # plan-session-limit-marker D1
+            print("  --max-sessions 1 ends the run here")
         if goal:  # the goal run's paused work and pauses, read only (paused-work D6, goal-ordering D7)
             Dispatcher.carry_verdict(goal, d.previous_goal(goal))
             for line in paused_lines(d, goal):
@@ -5133,12 +5135,9 @@ def plan_run(d: Dispatcher, steps: int, goal: GoalRun | None, max_sessions: int 
                           idle_ask=d.cfg.idle_ask, product=d.product_team(), skip=escalating,
                           phases=d.cfg.team_phases(), paused=paused, goal_work=work,
                           reviews=d.cfg.review_map(), gates=gates, waits=cond_waits)
-    limit = (max_sessions or d.cfg.goal_max_sessions) if goal else None
-    for n, s in enumerate(f.steps, 1):
+    for n, s in enumerate(f.steps, 1):  # no goal here, so no session limit (plan-session-limit-marker D2)
         phase = s.phase + (" (resume)" if s.resume else "")
         print(plan_line(n, s.team, phase, s.handover, s.title))
-        if n == limit and n < len(f.steps):
-            print(f"  --max-sessions {limit} ends the run here")
     for item in escalating:
         print(f"Not predicted: {item} would be escalated first (it waits for a team that is not set up).")
     for note in f.notes:
