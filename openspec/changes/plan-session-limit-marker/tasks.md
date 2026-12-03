@@ -34,5 +34,5 @@ syncing its specs are not part of this work (a separate phase after the author c
 - [x] 4.1 Full suite `python -m pytest radark/tests` passes; report failing or flaky tests per `$HO_HUB/AGENTS.md`
   §10, never hidden with retries or skips.
 - [x] 4.2 Commit locally (no push, tag, release or reinstall) citing HO-20261203-yali.
-- [ ] 4.3 `ho done HO-20261203-yali -m "..."` listing the commits, the change name `plan-session-limit-marker`, the
+- [x] 4.3 `ho done HO-20261203-yali -m "..."` listing the commits, the change name `plan-session-limit-marker`, the
   test count, and that the marker was unreachable in every plan shape (D1–D3) and how it was fixed.
