@@ -52,5 +52,5 @@ Handover: HO-20261203-sjqi (RB-053). Decisions and assumptions: see design.md (D
   AGENTS.md §10 (no retries, no skips). Verify: test counts recorded for the result.
 - [x] 4.2 Commit locally (no push, tag, release or reinstall), citing HO-20261203-sjqi; check the diff holds nothing
   private. Verify: `git log` shows the commits.
-- [ ] 4.3 Report with `ho done HO-20261203-sjqi -m "<grammar as built, commits, test counts>"` and `ho sync`.
+- [x] 4.3 Report with `ho done HO-20261203-sjqi -m "<grammar as built, commits, test counts>"` and `ho sync`.
   Verify: `ho show HO-20261203-sjqi --json` shows radark-factory `done`.
