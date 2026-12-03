@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -12,7 +13,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import workflow
+from . import owner_items, workflow
 from .awake import DEFAULT as KEEP_AWAKE_DEFAULT, KeepAwake, parse_keep_awake
 
 DEFAULT_ANSWER = (
@@ -94,6 +95,8 @@ class Config:
     keep_awake: KeepAwake = KEEP_AWAKE_DEFAULT  # default of `--keep-awake`: off, on or a daily range (keep-awake D2);
     # without `[loop] keep_awake` the whole run (keep-awake-by-default D1)
     owner_team: str = "owner"
+    backlog_prefixes: tuple[str, ...] | None = None  # top-level `backlog_prefixes`, upper-cased; None: the default
+    # backlog-ID rule of `owner_items` (backlog-id-prefixes D1)
     goal_max_sessions: int = 40  # safety limits of a goal run (goal-run design G1)
     goal_max_hours: float = 12
     parallel_sessions: int = 1  # sessions at once, one per repository and handover (parallel-sessions D1)
@@ -300,6 +303,7 @@ def load(path: str | Path, legacy_note: str | None = None) -> Config:
         idle_reask_minutes=loop.get("idle_reask_minutes", 60),
         keep_awake=_keep_awake(loop["keep_awake"]) if "keep_awake" in loop else KEEP_AWAKE_DEFAULT,
         owner_team=str(data.get("owner_team", "owner")),
+        backlog_prefixes=_backlog_prefixes(data["backlog_prefixes"]) if "backlog_prefixes" in data else None,
         goal_max_sessions=int(goal.get("max_sessions", 40)),
         goal_max_hours=float(goal.get("max_hours", 12)),
         parallel_sessions=loop.get("parallel_sessions", 1),
@@ -638,6 +642,27 @@ def claude_login(cfg: Config) -> str:
     return unknown.format("gave no readable answer" if out.returncode == 0 else "not available")
 
 
+def _backlog_prefixes(value) -> tuple[str, ...]:
+    """Top-level `backlog_prefixes`: a list of prefixes (letters and digits, starting with a letter), upper-cased and
+    de-duplicated in order (backlog-id-prefixes D1)."""
+    if not isinstance(value, list):
+        raise ConfigError(f"backlog_prefixes must be a list of prefixes such as [\"BL\", \"RB\"], not {value!r}")
+    out = []
+    for p in value:
+        if not isinstance(p, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", p):
+            raise ConfigError(f"backlog_prefixes: {p!r} is no prefix (letters and digits, starting with a letter)")
+        if p.upper() not in out:
+            out.append(p.upper())
+    return tuple(out)
+
+
+def backlog_rule(cfg: Config) -> str:
+    """The backlog-ID rule in use, for the start summary and `dry-run` (backlog-id-prefixes D5)."""
+    if cfg.backlog_prefixes is None:
+        return owner_items.default_rule_text()
+    return ", ".join(cfg.backlog_prefixes) or "none"
+
+
 def summary(cfg: Config, version: str, ho: str | None = None, login: str | None = None) -> str:
     """`ho`: the `ho` version line text, e.g. `0.2.0 (contract 1)` (ho-contract-check D4); `login`: the Claude Code
     login state, appended to the Claude Code line after `; ` (claude-login-state D3)."""
@@ -656,6 +681,7 @@ def summary(cfg: Config, version: str, ho: str | None = None, login: str | None 
             [f"user-defined: {', '.join(custom)}"] if custom else [])
         lines.append(f"Workflow profiles: {cfg.workflow_dir} ({'; '.join(parts)})")
     lines.append(f"Owner (escalations): {cfg.owner_team}")
+    lines.append(f"Backlog IDs (owner questions): {backlog_rule(cfg)}")
     lines.append(f"Claude Code: {version}; {login}" if login else f"Claude Code: {version}")
     if ho:
         lines.append(f"ho: {ho}")

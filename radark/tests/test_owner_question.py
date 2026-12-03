@@ -81,10 +81,10 @@ def new_owner(title, body="Still waiting."):
     return {"ho": ["new", "--to", "owner", "--title", title, "--expects", "response", "-m", body]}
 
 
-def questions(*hs):
+def questions(*hs, prefixes=None):
     out = []
     for h in hs:
-        keys, texts = oi.question_keys(summary(h), h.get("body"))
+        keys, texts = oi.question_keys(summary(h), h.get("body"), prefixes=prefixes)
         out.append({"id": h["id"], "title": h["title"], "created": h["created"], "keys": keys, "texts": texts})
     return out
 
@@ -92,7 +92,8 @@ def questions(*hs):
 # ---- the matching rule (task 1.1)
 
 def test_ids_and_normalize():
-    assert oi.backlog_ids("RB-052: x; pub-7 and HO-20261203-AbCd") == {"RB-052", "PUB-7"}
+    assert oi.backlog_ids("RB-052: x; pub-7 and HO-20261203-AbCd", prefixes=("RB", "PUB")) == {"RB-052", "PUB-7"}
+    assert oi.backlog_ids("RB-052: x; pub-7 and HO-20261203-AbCd") == {"RB-052"}  # default: capital prefixes only
     assert oi.handover_ids("see ho-20261203-AbCd") == {"HO-20261203-abcd"}
     assert oi.normalize("  The  Publication-task! ") == "the publication task"
 
@@ -100,7 +101,8 @@ def test_ids_and_normalize():
 def test_backlog_id_in_the_title_covers_an_item():
     qs = questions(q())
     assert oi.item_covering({"item": "RB-7 publication"}, qs)["id"] == A
-    assert oi.item_covering({"item": "rb-7 publication"}, qs)["id"] == A  # without case
+    qs = questions(q(), prefixes=("RB", "PUB"))
+    assert oi.item_covering({"item": "rb-7 publication"}, qs, prefixes=("RB", "PUB"))["id"] == A  # without case
 
 
 def test_different_item_not_covered():
@@ -142,6 +144,56 @@ def test_backlog_ids_in_a_new_handovers_body_are_not_keys():
 def test_oldest_of_two_matches_covers():
     later = q(B, created="2026-10-17T09:00:00.000Z")
     assert oi.item_covering({"item": "RB-7"}, questions(later, q()))["id"] == A
+
+
+# ---- backlog-ID prefixes (backlog-id-prefixes, HO-20261203-dnbo)
+
+def test_default_rule_reads_no_technical_tokens():
+    text = "UTF-8, SHA-256, SHA3-256, ISO-8601, RFC-9110, phase-2, v-1, X-1, md-5 and HO-20261203-abcd"
+    assert oi.backlog_ids(text) == set()
+    assert oi.backlog_ids("RB-7 and BL-12, APP2-3") == {"RB-7", "BL-12", "APP2-3"}
+    assert not oi.is_backlog_id("HO-20261203-abcd") and oi.is_backlog_id("RB-7") and not oi.is_backlog_id("SHA-256")
+
+
+def test_questions_sharing_only_a_technical_token_are_not_matched():
+    qs = questions(q(title="Export files as UTF-8", tags=("escalation", "SHA-256")))
+    assert qs[0]["keys"] == {A}
+    assert oi.item_covering({"item": "Store logs as UTF-8 with a SHA-256 checksum"}, qs) is None
+    assert oi.new_covering({"title": "UTF-8 in the import"}, "", questions(q(title="UTF-8 in the export"))) is None
+    body = prompts.idle_escalation_body("product", {"reason": "r", "waiting_for_owner": [
+        {"item": "SHA-256 checksums", "why": "w"}]})
+    qs = questions(q(title="product: 1 backlog item waits for the owner", body=body))
+    assert oi.item_covering({"item": "SHA-256 of the logs"}, qs) is None
+    assert oi.new_covering({"title": "Checksums", "tags": ["SHA-256"]}, "", qs) is None
+
+
+def test_configured_prefixes_replace_the_default():
+    bl = ("BL",)
+    qs = questions(q(title="BL-12: choose the price"), prefixes=bl)
+    assert oi.item_covering({"item": "bl-12 publication"}, qs, prefixes=bl)["id"] == A
+    assert oi.new_covering({"title": "x", "tags": ["bl-12"]}, "", qs, prefixes=bl)["id"] == A
+    qs = questions(q(), prefixes=bl)  # titled RB-7
+    assert oi.item_covering({"item": "RB-7 publication"}, qs, prefixes=bl) is None
+    assert oi.backlog_ids("UTF-8 and BL-1", prefixes=("UTF", "BL")) == {"UTF-8", "BL-1"}  # the owner's list rules
+    none = ()
+    qs = questions(q(), prefixes=none)
+    assert qs[0]["keys"] == {A} and oi.backlog_ids("RB-7 BL-12", prefixes=none) == set()
+    assert oi.item_covering({"item": "RB-7 publication", "asked_in": A}, qs, prefixes=none)["id"] == A
+    assert oi.new_covering({"title": "x", "refs": [A]}, "", qs, prefixes=none)["id"] == A
+
+
+def test_dispatcher_uses_the_configured_prefixes(env):
+    idle_env(env, [idle_verdict("BL-12 publication")], q(title="BL-12: choose the price"))
+    env.config_path.write_text('backlog_prefixes = ["bl"]\n' + env.config_path.read_text())
+    assert env.cfg().backlog_prefixes == ("BL",)
+    disp(env).loop(once=True)
+    assert calls(env, "new") == [] and len(log_events(env, "idle_escalation_skipped")) == 1
+
+
+def test_dispatcher_default_escalates_an_item_sharing_only_utf8(env):
+    idle_env(env, [idle_verdict("Store logs as UTF-8")], q(title="Export files as UTF-8"))
+    disp(env).loop(once=True)
+    assert len(calls(env, "new")) == 1 and log_events(env, "idle_escalation_skipped") == []
 
 
 # ---- open owner questions and prompts (tasks 2.1, 2.2)

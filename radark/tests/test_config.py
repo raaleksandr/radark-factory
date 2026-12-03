@@ -223,3 +223,28 @@ def test_pipeline_name_refused(tmp_path, value):
     p.write_text(f"name = {value}\n" + p.read_text(encoding="utf-8"), encoding="utf-8")
     with pytest.raises(config_mod.ConfigError, match="name"):
         config_mod.load(p)
+
+
+def test_backlog_prefixes_load_validate_and_summary(tmp_path, env, capsys):
+    p = write_config(tmp_path)
+    cfg = config_mod.load(p)
+    assert cfg.backlog_prefixes is None
+    rule = "Backlog IDs (owner questions): default rule (capital prefix of 2+ letters; not "
+    assert rule in config_mod.summary(cfg, "v")
+    base = p.read_text()
+    p.write_text('backlog_prefixes = ["bl", "RB", "BL"]\n' + base)
+    cfg = config_mod.load(p)
+    assert cfg.backlog_prefixes == ("BL", "RB")
+    assert "Backlog IDs (owner questions): BL, RB\n" in config_mod.summary(cfg, "v")
+    p.write_text("backlog_prefixes = []\n" + base)
+    cfg = config_mod.load(p)
+    assert cfg.backlog_prefixes == () and "Backlog IDs (owner questions): none\n" in config_mod.summary(cfg, "v")
+    for bad in ('"BL"', '["B-L"]', '[1]', '["7B"]'):
+        p.write_text(f"backlog_prefixes = {bad}\n" + base)
+        with pytest.raises(config_mod.ConfigError, match="backlog_prefixes"):
+            config_mod.load(p)
+    from radark.__main__ import main
+    env.config_path.write_text('backlog_prefixes = ["B-L"]\n' + env.config_path.read_text())
+    capsys.readouterr()
+    assert main(["--config", str(env.config_path), "dry-run"]) == 2
+    assert "backlog_prefixes" in capsys.readouterr().err

@@ -29,6 +29,7 @@ given, whatever its name. Configuration keys are the same for both names.
 | `run_dir` | run-time directory (relative to the config file), used as given when set. Default `.radark`; if `.radark` does not exist but the legacy `.harness` does, `.harness`; if both exist: exit 2, remove or rename one or set `run_dir` |
 | `ho`, `claude` | command name on `PATH`, or a list such as `["python", "D:\\...\\ho.py"]` |
 | `owner_team` | hub team of the human owner, default `owner`; escalation handovers go there. It must be a hub team (`ho teams`) and must not be in `[[teams]]`; `run` / `dry-run` refuse to start otherwise |
+| `backlog_prefixes` | list of backlog-ID prefixes, such as `["BL", "RB"]` (letters and digits, starting with a letter; compared without case); only these link owner questions as the *same item* (see *Owner workflow (escalations)*). `[]`: no backlog-ID keys. Not set: the default rule (capital prefix of two or more letters, not a technical token such as `UTF-8` or `SHA-256`). An invalid value stops `run` / `dry-run` with exit 2 |
 | `[[teams]]` `id`, `repo`, `kind`, `profile` | in priority order; `kind = "technical"` (the work phases of its profile: propose / apply / archive for `openspec`, apply only for `plain`) or `"product"` (act on handovers) or `"reviewer"` (an independent read-only review of every finished task of the technical teams it lists in `reviews`; see **Reviewer team**); `profile`: the team's workflow profile, default `[workflow] profile` (see **Workflow profiles**) |
 | `[[teams]]` `reviews`, `review_rounds` | a reviewer team only: `reviews = ["app"]`, the configured technical teams it reviews (a technical team may have several reviewers; empty or missing: it only handles handovers addressed to it, a note in `dry-run`); `review_rounds` 3 (integer ≥ 1: rejected verdicts of this reviewer per task before the owner is asked). Errors stop with exit 2: a reviewed team that is not configured or not `technical`, either key on another kind |
 | `[[teams]]` `review_focus`, `review_focus_file` | a reviewer team only, one of the two: what the reviewer checks, quoted in its verdict prompt. `review_focus`: inline text (non-empty); `review_focus_file`: a UTF-8 file relative to the configuration file, read again for each verdict prompt (a failed re-read uses the text read at start and prints a problem). Without either, the reviewer's workflow profile may supply a `review-focus` template; with no focus at all `check`, `dry-run` and the start summary warn. Errors stop with exit 2: either key on another kind, both set, `review_focus` not a non-empty string, the file missing, not UTF-8 or empty |
@@ -699,8 +700,14 @@ there; with genuinely new information, `ho comment` the open one. An idle verdic
 already asked in as `asked_in`. Whether two things are about the *same item* is decided by their **item keys**,
 with no hub field needed:
 
-- keys are backlog IDs (letters and digits, a hyphen, digits, such as `RB-7`; compared without case; never a
-  handover ID) and handover IDs;
+- keys are backlog IDs (a prefix, a hyphen, digits, such as `RB-7`; compared upper-cased; never a handover ID) and
+  handover IDs. With `backlog_prefixes = ["BL", "RB"]` only these prefixes count, without case (`bl-12` = `BL-12`;
+  the list replaces the default rule; `[]` turns backlog-ID keys off). Without the key, the default rule: the prefix
+  is written in capitals and starts with at least two letters (`RB-7`, `BL-12`, `APP2-3`; not `phase-2`, `v-1`), and
+  the prefix, with or without its trailing digits, is not a common technical token (`UTF`, `UCS`, `SHA`, `MD`,
+  `CRC`, `AES`, `RSA`, `ISO`, `IEC`, `RFC`, `CVE`, `PEP`, `ECMA`, `TLS`, `SSL`, `HTTP`, `IPV`), so `UTF-8`, `SHA-256`
+  and `SHA3-256` never link two questions. A backlog with lower-case or one-letter prefixes sets `backlog_prefixes`.
+  The start lines and `dry-run` show the rule in use (`Backlog IDs (owner questions): ...`);
 - an open owner question's keys: its own ID, the IDs in its title, its refs, its backlog-ID tags and, for a
   dispatcher idle escalation, the backlog IDs of each listed item;
 - an idle verdict item's keys: the IDs in its text and its `asked_in`;

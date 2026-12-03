@@ -2612,7 +2612,7 @@ class Dispatcher:
         else:
             covered, uncovered = [], []
             for w in verdict["waiting_for_owner"]:
-                q = owner_items.item_covering(w, questions)
+                q = owner_items.item_covering(w, questions, prefixes=self.cfg.backlog_prefixes)
                 (covered if q else uncovered).append((w, q) if q else w)
         open_map = {w["item"]: q["id"] for w, q in covered}
         if not uncovered:
@@ -2654,7 +2654,7 @@ class Dispatcher:
                 body = self.hub.show(h["id"]).get("body")
             except HoError:
                 body = None
-            keys, texts = owner_items.question_keys(h, body)
+            keys, texts = owner_items.question_keys(h, body, prefixes=self.cfg.backlog_prefixes)
             out.append({"id": h["id"], "title": h.get("title") or "", "created": h.get("created") or "",
                         "keys": keys, "texts": texts})
         return sorted(out, key=lambda q: q["created"])
@@ -2695,10 +2695,11 @@ class Dispatcher:
                 body = self.hub.show(hid, team=team).get("body") or ""
             except HoError:
                 body = ""
-            q = owner_items.new_covering(h, body, snap["questions"])
+            q = owner_items.new_covering(h, body, snap["questions"], prefixes=self.cfg.backlog_prefixes)
             if q is None:
                 continue
-            keys = owner_items.shared(owner_items.new_handover_keys(h, body), q["keys"]) or ["same title"]
+            keys = owner_items.shared(owner_items.new_handover_keys(h, body, prefixes=self.cfg.backlog_prefixes),
+                                      q["keys"]) or ["same title"]
             info = dict(team=team, handover=hid, into=q["id"], keys=keys, session=session, step=step)
             text = (f"Folded from {hid} \"{h.get('title') or ''}\" (created by the {session} session; same item: "
                     f"{', '.join(keys)}):\n\n" + "\n".join("> " + line for line in (body.rstrip() or "(no body)")
