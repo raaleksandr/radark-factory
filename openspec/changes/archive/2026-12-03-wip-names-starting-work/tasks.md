@@ -29,7 +29,7 @@ Handover: HO-20261202-medx. Archiving and spec sync are a separate phase after t
       result. Other failures or flakes follow hub AGENTS.md §10 (report, no retries or skips).
 - [x] 3.3 The diff holds no private paths, names or hub excerpts.
 - [x] 3.4 Commit locally (no push, tag, release or reinstall), citing HO-20261202-medx.
-- [ ] 3.5 `ho done HO-20261202-medx -m "<summary: the race in wip() (a real dispatcher bug), the fix, the forced-order
+- [x] 3.5 `ho done HO-20261202-medx -m "<summary: the race in wip() (a real dispatcher bug), the fix, the forced-order
       tests and their hand check, full-suite runs and results>"`.
 
 ## Apply notes
@@ -44,3 +44,4 @@ Handover: HO-20261202-medx. Archiving and spec sync are a separate phase after t
 - 3.1: `python -m pytest radark/tests/test_parallel.py`: 5 runs in a row, 52 passed each.
 - 3.2: full suite `radark-test-slot python -m pytest radark/tests`, 3 runs: 1694 passed (13:14), 1694 passed
   (12:07), 1694 passed (12:38); no failures or flakes.
+- 3.5: reported done; the handover shows this team's state `done` and the author closed it.
