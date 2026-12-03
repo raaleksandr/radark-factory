@@ -50,5 +50,5 @@ syncing its specs are not part of this work (a separate phase after the author c
   §10, never hidden with retries or skips.
 - [x] 5.2 Commit locally (no push, tag, release or reinstall) citing HO-20261203-dnbo; nothing private in the
   public repository.
-- [ ] 5.3 `ho done HO-20261203-dnbo -m "..."` listing the commits, the change name `backlog-id-prefixes`, the chosen
+- [x] 5.3 `ho done HO-20261203-dnbo -m "..."` listing the commits, the change name `backlog-id-prefixes`, the chosen
   default (D2) and the test count.
