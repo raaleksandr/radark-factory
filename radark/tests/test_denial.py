@@ -295,6 +295,7 @@ def test_goal_report_lists_denials_not_escalated(env):
     path.write_text("Finish B-1.", encoding="utf-8")
     d = apply_item(env, DONE)
     d.start_goal(GoalRun(path, "Finish B-1.", 1, 12))
+    d.goal.opening = False  # the opening goal check is not under test here (goal-ordering-holds-and-lifts D1)
     env.set_claude([denied()])
     assert d.loop() == 6  # the session limit ends the run
     [x] = log_events(env, "goal_result")[0]["unescalated_denials"]
@@ -313,6 +314,7 @@ def test_goal_report_without_denials(env):
     path.write_text("Finish B-1.", encoding="utf-8")
     d = apply_item(env, DONE)
     d.start_goal(GoalRun(path, "Finish B-1.", 1, 12))
+    d.goal.opening = False  # the opening goal check is not under test here (goal-ordering-holds-and-lifts D1)
     env.set_claude([{"steps": [START], "result": {"result": "Done."}}])
     assert d.loop() == 6
     assert log_events(env, "goal_result")[0]["unescalated_denials"] == []

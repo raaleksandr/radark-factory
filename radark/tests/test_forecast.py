@@ -242,8 +242,7 @@ def test_plan_prints_the_steps_and_writes_nothing(env, capsys):
     plan_hub(env)
     goal = goal_files(env)
     before = files(env)
-    assert main(["--config", str(env.config_path), "plan", "--goal", str(goal), "--max-sessions", "2",
-                 "--steps", "6"]) == 0
+    assert main(["--config", str(env.config_path), "plan", "--steps", "6"]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert files(env) == before
     run = env.root / "run"
@@ -253,8 +252,6 @@ def test_plan_prints_the_steps_and_writes_nothing(env, capsys):
     steps = [x.split()[1:4] for x in lines if x.startswith("  ") and x.strip()[0].isdigit()]
     assert steps == [["backend", "propose", B], ["backend", "apply", B], ["app", "review", B],
                      ["backend", "archive", B], ["app", "apply", A], ["product", "review", A]]
-    marker = lines.index("  --max-sessions 2 ends the run here")
-    assert lines[marker - 1].split()[1:3] == ["backend", "apply"]
     assert lines[-1].startswith("Assumes: reviews accept the work")
 
 
@@ -263,9 +260,10 @@ def test_plan_stops_at_the_goal_check(env, capsys):
     plan_hub(env)
     assert main(["--config", str(env.config_path), "plan", "--goal", str(goal_files(env)), "--steps", "20"]) == 0
     lines = capsys.readouterr().out.splitlines()
-    last = [x for x in lines if x.startswith("  ") and x.strip()[0].isdigit()][-1]
+    (last,) = [x for x in lines if x.startswith("  ") and x.strip()[0].isdigit()]  # the opening check only (D1)
     assert last.split()[1:] == ["product", "goal", "check"]
-    assert lines[lines.index(last) + 1] == "Stops: the next steps depend on the goal check's verdict."
+    assert lines[lines.index(last) + 1] == ("Stops: every goal run opens with a goal check of the product team; "
+                                            "the next steps depend on its verdict.")
 
 
 def test_plan_with_carried_guidance_is_one_goal_check(env, capsys):
@@ -277,7 +275,8 @@ def test_plan_with_carried_guidance_is_one_goal_check(env, capsys):
     lines = capsys.readouterr().out.splitlines()
     steps = [x for x in lines if x.startswith("  1.")]
     assert len(steps) == 1 and "goal check" in steps[0] and not any(x.startswith("  2.") for x in lines)
-    assert any(x.startswith("Stops: the product team has not received") for x in lines)
+    assert any(x.startswith("Stops: every goal run opens with a goal check") and "latest guidance" in x
+               for x in lines)
     assert files(env) == before
 
 

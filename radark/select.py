@@ -27,9 +27,71 @@ def handover_ids(text: str) -> list[str]:
 
 
 def paused_ids(goal: str) -> list[str]:
-    """IDs on the goal file's `Paused:` lines (after optional `-` / `*` list marks, any case) (D1)."""
-    return list(dict.fromkeys(i for line in (goal or "").splitlines() if PAUSED_LINE.match(line)
-                              for i in handover_ids(line)))
+    """IDs on the goal file's `Paused:` lines (after optional `-` / `*` list marks, any case) (D1), before a whole-word
+    `until`: the IDs after it belong to the condition (goal-ordering-holds-and-lifts D2). `Paused: team …` lines name
+    teams, not items."""
+    return list(dict.fromkeys(i for p in goal_pauses(goal) for i in p.ids))
+
+
+UNTIL = re.compile(r"\buntil\b", re.IGNORECASE)
+TEAM_WORD = re.compile(r"^team\b", re.IGNORECASE)
+EXCEPT_GOAL = re.compile(r"\bexcept\s+goal\s+work\b", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class Pause:
+    """One pause of a goal run (goal-ordering-holds-and-lifts D2): handover IDs or teams, optionally ending with a
+    condition of the wait grammar after `until`. `cond` is a `waits.Condition`, a `waits.Invalid` or None (no
+    `until`)."""
+    ids: tuple[str, ...] = ()
+    teams: tuple[str, ...] = ()
+    except_goal: bool = False
+    until: str | None = None  # the condition text as written
+    cond: object = None
+
+    @property
+    def target(self) -> str:
+        return ("team " + ", ".join(self.teams)) if self.teams else ", ".join(self.ids)
+
+    @property
+    def until_text(self) -> str | None:
+        """The canonical condition (`Condition.text()`), the text as written when it is invalid, None without one."""
+        if self.until is None:
+            return None
+        return self.cond.text() if hasattr(self.cond, "text") else self.until
+
+    @property
+    def key(self) -> str:
+        return self.target + (f" until {self.until_text}" if self.until is not None else "")
+
+
+def parse_pause(text: str) -> Pause | None:
+    """A pause from the text after `Paused:` (goal file) or a verdict's `paused` string (an optional `Paused:` prefix
+    is accepted); None when it names no handover and no team (D2)."""
+    from . import waits  # waits imports this module
+    rest = PAUSED_LINE.sub("", text or "", count=1).strip()
+    m = UNTIL.search(rest)
+    if m and not (handover_ids(rest[:m.start()]) or TEAM_WORD.match(rest[:m.start()].strip())):
+        m = None  # `until` before any target is prose (`Paused: (until later) HO-…`): a plain pause, as before
+    target, until = (rest[:m.start()], rest[m.end():].strip().rstrip(".").strip()) if m else (rest, None)
+    target = target.strip()
+    cond = waits.parse(until) if until is not None else None
+    if TEAM_WORD.match(target):
+        names = EXCEPT_GOAL.sub(" ", TEAM_WORD.sub("", target, count=1))
+        teams = tuple(dict.fromkeys(t for t in re.split(r"[\s,;]+", names.strip(" .`*_")) if t))
+        if not teams:
+            return None
+        return Pause(teams=teams, except_goal=bool(EXCEPT_GOAL.search(target)), until=until, cond=cond)
+    ids = tuple(handover_ids(target))
+    if not ids:
+        return None
+    return Pause(ids=ids, until=until, cond=cond)
+
+
+def goal_pauses(goal: str) -> list[Pause]:
+    """The pauses of the goal file's `Paused:` lines, in order, without repeats (D2)."""
+    found = (parse_pause(line) for line in (goal or "").splitlines() if PAUSED_LINE.match(line))
+    return list({p.key: p for p in found if p is not None}.values())
 
 
 def goal_text_ids(goal: str) -> list[str]:

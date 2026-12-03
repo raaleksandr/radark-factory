@@ -199,6 +199,7 @@ class Dispatcher:
         self._review_gates: dict[str, list[dict]] = {}  # the last selection's review gates (reviewer-team-kind R6)
         self._condition_waits: list[dict] = []  # the last selection's held waits (session-wait-holds-item D8)
         self.dry = False  # dry-run: reads only, writes no goal.json
+        self._saved_pauses: list | None = None  # the pauses as last written to goal.json (goal-ordering D4)
         self._started_once = False
         self._drain_note = False
         self._print = out or console_print
@@ -365,14 +366,19 @@ class Dispatcher:
         if self.goal is None:
             return sel.ordered(sel.candidates(teams, inboxes, shows, self.state.records, held,
                                               self.cfg.team_phases(), reviews=reviews, gates=gates, waits=cond))
+        self.goal_pauses_update(shows)  # lift, invalid, gone wrong before selection (goal-ordering D4-D6)
         skips, work = self.goal_skips()
         skipped: list[sel.Candidate] = []
         cands = sel.candidates(teams, inboxes, shows, self.state.records, held, self.cfg.team_phases(),
                                skip=skips, skipped=skipped, reviews=reviews, gates=gates, waits=cond)
+        team_holds = self.goal_team_holds()
+        if team_holds:  # a paused team's non-goal work (goal-ordering-holds-and-lifts D3)
+            skipped += [c for c in cands if c.team in team_holds and c.handover not in work]
+            cands = [c for c in cands if not (c.team in team_holds and c.handover not in work)]
         for c in cands:
             c.goal_work = c.handover in work
         if not dry:
-            self.goal_skip_notices(skipped, skips, cands)
+            self.goal_skip_notices(skipped, skips, cands, team_holds, work)
         return sel.ordered(cands)
 
     # ---- the reviewer team (reviewer-team-kind)
@@ -717,13 +723,50 @@ class Dispatcher:
                 sent = []
         return [h["id"] for h in sent if h.get("id") and h.get("created", "") >= g.started_ts]
 
-    def goal_paused(self, g: GoalRun | None = None) -> dict[str, str]:
-        """Paused handover ID -> source (`goal file`, `goal check`) (D1)."""
+    def goal_pause_list(self, g: GoalRun | None = None) -> list[tuple[sel.Pause, dict]]:
+        """The run's pauses (goal-ordering-holds-and-lifts D2, D4, D5): from the goal file's `Paused:` lines and the
+        latest verdict's `paused` list, each with its record (`since`, `state`, `detail`) carried from `g.pauses`;
+        g.pauses is replaced by the current list (in memory; saved by the caller). No hub call."""
         g = g or self.goal
-        out = {i: "goal file" for i in sel.paused_ids(g.text)}
-        for i in g.product_paused:
-            out.setdefault(i, "goal check")
+        teams = {t.id for t in self.cfg.teams}
+        stored = {(e.get("source"), e.get("key")): e for e in g.pauses if isinstance(e, dict)}
+        verdict = [p for x in g.product_paused if (p := sel.parse_pause(x)) is not None]
+        out, seen = [], set()
+        for source, pauses in (("goal file", sel.goal_pauses(g.text)), ("goal check", verdict)):
+            for p in pauses:
+                if (source, p.key) in seen:
+                    continue
+                seen.add((source, p.key))
+                old = stored.get((source, p.key)) or {}
+                since = old.get("since") or (now_ts() if source == "goal file" else (g.check_ended or now_ts()))
+                e = {"key": p.key, "source": source, "target": p.target, "until": p.until_text, "since": since,
+                     "state": old.get("state") or "active", "detail": old.get("detail") or ""}
+                if old.get("lifted"):
+                    e["lifted"] = old["lifted"]
+                unknown = [t for t in p.teams if t not in teams]
+                if isinstance(p.cond, waits_mod.Invalid):
+                    e["state"], e["detail"] = "invalid", p.cond.reason
+                elif p.cond is not None and p.cond.kind == "handover" and p.cond.handover in p.ids:
+                    e["state"], e["detail"] = "invalid", "the condition names a handover this pause holds"
+                elif unknown:
+                    e["state"] = "invalid"
+                    e["detail"] = ("unknown team " + ", ".join(unknown)
+                                   + ("; ignored" if len(unknown) == len(p.teams) else ""))
+                out.append((p, e))
+        g.pauses = [e for _, e in out]
         return out
+
+    @staticmethod
+    def pause_reason(e: dict) -> str:
+        """`paused by goal until <condition>` while a valid condition is awaited, else `paused by goal` (D7)."""
+        if e.get("until") and e["state"] in ("active", "wrong"):
+            return f"{sel.PAUSED_REASON} until {e['until']}"
+        return sel.PAUSED_REASON
+
+    def goal_paused(self, g: GoalRun | None = None) -> dict[str, str]:
+        """Paused handover ID -> source (`goal file`, `goal check`) of the item pauses that hold (D1; a lifted pause
+        holds nothing, goal-ordering-holds-and-lifts D4)."""
+        return {i: src for i, (_, src, _, _) in self.goal_item_holds(g).items()}
 
     def goal_work_ids(self, g: GoalRun | None = None, paused: dict | None = None) -> set[str]:
         """Goal work (D2): the goal text outside `Paused:` lines, the verdict's `goal_work` list and the IDs in its
@@ -736,45 +779,162 @@ class Dispatcher:
             ids.update(sel.handover_ids(x))
         return ids - set(paused)
 
+    def goal_item_holds(self, g: GoalRun | None = None) -> dict[str, tuple[str, str, str | None, str]]:
+        """Handover ID -> (reason, source, until, pause key) of the item pauses that hold; the goal file first."""
+        out: dict[str, tuple[str, str, str | None, str]] = {}
+        for p, e in self.goal_pause_list(g):
+            if e["state"] == "lifted" or not p.ids:
+                continue
+            for i in p.ids:
+                out.setdefault(i, (self.pause_reason(e), e["source"],
+                                   e["until"] if e["state"] != "invalid" else None, e["key"]))
+        return out
+
+    def goal_team_holds(self, g: GoalRun | None = None) -> dict[str, tuple[str, str, str | None, str]]:
+        """Team -> (reason, source, until, pause key) of the team pauses that hold (D3): configured teams only."""
+        teams = {t.id for t in self.cfg.teams}
+        out: dict[str, tuple[str, str, str | None, str]] = {}
+        for p, e in self.goal_pause_list(g):
+            if e["state"] == "lifted" or not p.teams:
+                continue
+            until = e["until"] if e["state"] != "invalid" else None
+            for t in p.teams:
+                if t in teams:  # an unknown team holds nothing (D5)
+                    out.setdefault(t, (self.pause_reason(e), e["source"], until, e["key"]))
+        return out
+
+    def goal_hold(self, team: str, hid: str, skips: dict | None = None, work: set | None = None,
+                  teams: dict | None = None) -> tuple[str, str] | None:
+        """(reason, source) when the goal run gives `team` no session on `hid` now: an item pause or a wrap-up hold
+        (`skips`), or a pause of the team while `hid` is not goal work (D3)."""
+        if skips is None or work is None:
+            skips, work = self.goal_skips()
+        if hid in skips:
+            return skips[hid]
+        teams = self.goal_team_holds() if teams is None else teams
+        if team in teams and hid not in work:
+            return teams[team][:2]
+        return None
+
+    def goal_hold_fields(self, team: str, hid: str) -> dict:
+        """The `until` and `pause` fields of a `goal_paused_skip` event, and the pause key (D7)."""
+        if self.goal is None:
+            return {}
+        items = self.goal_item_holds()
+        if hid in items:
+            _, _, until, key = items[hid]
+            return {"until": until, "key": key} if until else {"key": key}
+        held = self.goal_team_holds().get(team)
+        if held:
+            _, _, until, key = held
+            return {**({"until": until} if until else {}), "pause": f"team {team}", "key": key}
+        return {}
+
     def goal_skips(self, g: GoalRun | None = None) -> tuple[dict[str, tuple[str, str]], set[str]]:
         """(handover ID -> (reason, source) for the items the goal run gives no session, goal-work IDs) (D3, D4);
-        the lists are kept in goal.json."""
+        team pauses are applied per candidate (`goal_team_holds`); the lists are kept in goal.json."""
         g = g or self.goal
-        paused = self.goal_paused(g)
+        items = self.goal_item_holds(g)
+        paused = {i: src for i, (_, src, _, _) in items.items()}
         work = self.goal_work_ids(g, paused)
-        skips = {i: (sel.PAUSED_REASON, src) for i, src in paused.items()}
+        skips = {i: (reason, src) for i, (reason, src, _, _) in items.items()}
         for hid, rec in self.state.records.items():
             wrapped = (rec.get("resume_after_timeout") or {}).get("reason") == "owner_wrap_up"
             if wrapped and hid not in work and hid not in skips:
                 skips[hid] = (sel.WRAPPED_REASON, "wrap-up")
         view = {i: src for i, (_, src) in skips.items()}
-        if g is self.goal and not self.dry and (view != g.paused or sorted(work) != g.goal_work):
+        if g is self.goal and not self.dry and (view != g.paused or sorted(work) != g.goal_work
+                                                or g.pauses != self._saved_pauses):
             g.paused, g.goal_work = view, sorted(work)
             self.goal_save()
         return skips, work
 
-    def goal_skip_notices(self, skipped: list[sel.Candidate], skips: dict, runnable: list[sel.Candidate]) -> None:
+    def goal_pauses_update(self, shows: dict | None = None) -> None:
+        """Evaluate every active pause's condition (D4-D6): lift it when it holds, mark it gone wrong (the next step is
+        a goal check), report invalid pauses once; a failing hub call keeps the pause for this check. Not in a dry
+        run (read-only views)."""
+        g = self.goal
+        if g is None or self.dry:
+            return
+        cache: dict[str, dict] = {}
+
+        def show(hid: str) -> dict:
+            if hid not in cache:
+                cache[hid] = (shows or {}).get(hid) or self.hub.show(hid)
+            return cache[hid]
+        ctx = waits_mod.Context(show=show, now=local_now(), goal_check_ended=g.check_ended)
+        changed = False
+        for p, e in self.goal_pause_list(g):
+            if e["state"] == "active" and isinstance(p.cond, waits_mod.Condition):
+                try:
+                    verdict, detail = waits_mod.evaluate(p.cond, ctx, e["since"])
+                except HoNotFound:
+                    e["state"], e["detail"], changed = "invalid", f"unknown handover {p.cond.handover}", True
+                except HoError as exc:
+                    self.problem(f"pause condition {p.cond.text()} could not be checked: {exc}; kept for now")
+                    continue
+                else:
+                    if verdict == "met":
+                        e.update(state="lifted", detail=detail, lifted=now_ts())
+                        changed = True
+                        self.log.write("goal_pause_lifted", source=e["source"], target=e["target"],
+                                       condition=e["until"], detail=detail)
+                        self.out(f"{stamp()}  pause lifted: {e['target']} ({e['until']})")
+                        for hid, info in list(g.skipped.items()):  # its items: runnable, a new skip line later
+                            if info.get("pause") == e["key"]:
+                                g.noticed.discard(hid)
+                                del g.skipped[hid]
+                    elif verdict == "wrong":
+                        e.update(state="wrong", detail=detail)
+                        changed = True
+                        self.log.write("goal_pause_wrong", source=e["source"], target=e["target"],
+                                       condition=e["until"], detail=detail)
+                        self.out(f"{stamp()}  pause went wrong: {e['target']} ({e['until']}): {detail}")
+                        if e["key"] not in g.wrong_pending:
+                            g.wrong_pending.append(e["key"])
+            if e["state"] == "invalid" and (e["source"], e["key"]) not in g.pause_noticed:
+                g.pause_noticed.add((e["source"], e["key"]))
+                ignored = e["detail"].endswith("; ignored")
+                self.log.write("goal_pause_invalid", source=e["source"], pause=e["key"], reason=e["detail"],
+                               held=not ignored)
+                self.out(f"{stamp()}  invalid pause condition ({e['source']}): {e['key']}: "
+                         f"{e['detail'].removesuffix('; ignored')}; "
+                         + ("ignored" if ignored else "held without an end until it is fixed"))
+        if changed:
+            self.goal_save()
+
+    def goal_skip_notices(self, skipped: list[sel.Candidate], skips: dict, runnable: list[sel.Candidate],
+                          teams: dict | None = None, work: set | None = None) -> None:
         """One console line and `goal_paused_skip` event per skipped item until it was runnable again (D6)."""
         for c in runnable:
             self.goal.noticed.discard(c.handover)
         for c in skipped:
-            self.goal_skip_notice(c.team, c.handover, c.phase, *skips[c.handover], title=c.title)
+            held = self.goal_hold(c.team, c.handover, skips, work if work is not None else set(), teams or {})
+            if held:
+                self.goal_skip_notice(c.team, c.handover, c.phase, *held, title=c.title)
 
     def goal_skip_notice(self, team: str, hid: str, phase: str, reason: str, source: str, title: str = "") -> None:
         g = self.goal
+        fields = self.goal_hold_fields(team, hid) if reason != sel.WRAPPED_REASON else {}
+        key = fields.pop("key", None)
         g.skipped[hid] = {"team": team, "phase": phase, "reason": reason,
-                          "title": title or (self.state.get(hid) or {}).get("title") or ""}
+                          "title": title or (self.state.get(hid) or {}).get("title") or "",
+                          **({"pause": key} if key else {})}
         if hid in g.noticed:
             return
         g.noticed.add(hid)
-        self.log.write("goal_paused_skip", team=team, handover=hid, phase=phase, reason=reason, source=source)
+        self.log.write("goal_paused_skip", team=team, handover=hid, phase=phase, reason=reason, source=source,
+                       **fields)
         self.out(f"{stamp()}  skip {team} {hid} ({phase}): {reason}")
 
-    def goal_paused_now(self, hid: str) -> tuple[str, str] | None:
-        """(reason, source) when a goal run gives `hid` no session now, else None."""
+    def goal_paused_now(self, hid: str, team: str | None = None) -> tuple[str, str] | None:
+        """(reason, source) when a goal run gives `hid` (of `team`, when given) no session now, else None."""
         if self.goal is None:
             return None
-        return self.goal_skips()[0].get(hid)
+        skips, work = self.goal_skips()
+        if team is None:
+            return skips.get(hid)
+        return self.goal_hold(team, hid, skips, work)
 
     def is_goal_work(self, cand: sel.Candidate) -> bool:
         return self.goal is not None and (cand.goal_work or cand.handover in self.goal_work_ids())
@@ -1554,7 +1714,8 @@ class Dispatcher:
         In a goal run an answer to a paused item is kept for later (paused-work D3); `notify`: the loop's call, which
         shows the skip line."""
         found = []
-        skips = self.goal_skips()[0] if self.goal is not None else {}
+        skips, work = self.goal_skips() if self.goal is not None else ({}, set())
+        teams = self.goal_team_holds() if self.goal is not None else {}
         for hid in list(self.state.records):
             link = self.state.open_escalation(hid)
             if not link or not self.state.blocked(hid):  # `clear` drops the link; an answer then is ignored
@@ -1566,9 +1727,10 @@ class Dispatcher:
                 continue
             event = next((e for e in shown.get("events", []) if e.get("team") == self.cfg.owner_team
                           and e.get("action") in ("respond", "decline")), None)
-            if event and hid in skips:
+            hold = self.goal_hold(link["team"], hid, skips, work, teams) if self.goal is not None else None
+            if event and hold:
                 if notify:
-                    self.goal_skip_notice(link["team"], hid, link.get("phase") or "apply", *skips[hid])
+                    self.goal_skip_notice(link["team"], hid, link.get("phase") or "apply", *hold)
             elif event:
                 found.append((hid, link, event, shown))
         return sorted(found, key=lambda f: f[2].get("at", ""))
@@ -1749,7 +1911,7 @@ class Dispatcher:
             return None
         if self._wrap_req is not None or self.ending(False) is not None:  # the run is being wound down
             return None
-        if self.goal_paused_now(cand.handover):  # paused meanwhile: no further step (paused-work D3)
+        if self.goal_paused_now(cand.handover, cand.team):  # paused meanwhile: no further step (paused-work D3)
             return None
         fallback = prompts.denial_rule(str(session_temp_dir(self.cfg, cand.team)))
         return hook_denials(r, fallback)
@@ -2504,6 +2666,7 @@ class Dispatcher:
         info = self.previous_goal(goal)
         self.carry_verdict(goal, info)
         carried = self.carry_guidance(goal, info)
+        goal.opening = True  # every goal run opens with a goal check (goal-ordering-holds-and-lifts D1)
         self.goal = goal
         self.log.write("goal_start", path=str(goal.path), goal=goal.text, hash=goal.hash,
                        max_sessions=goal.max_sessions, max_hours=goal.max_hours, budget=self.budget,
@@ -2535,6 +2698,8 @@ class Dispatcher:
             for key in ("product_paused", "product_goal_work"):  # older files: none (paused-work Migration)
                 if isinstance(info.get(key), list):
                     setattr(goal, key, [x for x in info[key] if isinstance(x, str)])
+        if info and isinstance(info.get("pauses"), list):  # since and state of the pauses (goal-ordering D4)
+            goal.pauses = [e for e in info["pauses"] if isinstance(e, dict) and isinstance(e.get("key"), str)]
 
     @staticmethod
     def carry_guidance(goal: GoalRun, info: dict | None) -> str | None:
@@ -2570,6 +2735,7 @@ class Dispatcher:
 
     def goal_save(self) -> None:
         write_json_atomic(self.cfg.run_dir / "goal.json", self.goal.to_json())
+        self._saved_pauses = json.loads(json.dumps(self.goal.pauses))  # goal_skips saves when they change
 
     def goal_for(self, team: str) -> str | None:
         """The goal text for a product-team prompt during a goal run, None otherwise (design G5)."""
@@ -2625,6 +2791,15 @@ class Dispatcher:
             self.state.meta["goal_cleanup_done"] = key
             self.state.save()
 
+    def goal_first(self) -> bool:
+        """The next step is a goal check before anything else: the run's opening check (goal-ordering D1), carried or
+        changed guidance (design G6), a pause gone wrong (goal-ordering D6)."""
+        g = self.goal
+        return bool(g.opening or g.pending or g.wrong_pending)
+
+    def goal_check_running(self) -> bool:
+        return any(w.kind == "goal" for w in self.workers)
+
     def goal_refresh(self) -> None:
         """Re-read the goal file between sessions; a change makes the next session a goal check (design G6)."""
         g = self.goal
@@ -2657,16 +2832,22 @@ class Dispatcher:
         return None
 
     def goal_pauses_text(self) -> str:
-        """The goal-check prompt's block on paused work and goal work (paused-work D7)."""
+        """The goal-check prompt's block on paused work and goal work (paused-work D7, goal-ordering D7)."""
         skips, work = self.goal_skips()
-        paused = {i: src for i, (reason, src) in skips.items() if reason == sel.PAUSED_REASON}
+        paused = {i: src for i, (reason, src) in skips.items() if reason.startswith(sel.PAUSED_REASON)}
         held = [i for i, (reason, _) in skips.items() if reason == sel.WRAPPED_REASON]
-        return prompts.paused_block(paused, sorted(work), held)
+        return prompts.paused_block(paused, sorted(work), held, pauses=self.goal.pauses,
+                                    wrong=self.goal.wrong_pending)
 
     def goal_check(self, cause: str | None = None) -> tuple[str, str] | None:
         """One product session instead of the idle ask (design G3, G4). Returns (end status, reason) or None.
-        cause `goal_work_done`: chosen because goal work is done, before other work (paused-work D5)."""
+        cause `goal_work_done`: chosen because goal work is done, before other work (paused-work D5); `opening`: the
+        run's first goal check, `pause_wrong`: a pause condition went wrong (goal-ordering-holds-and-lifts D1, D6)."""
         g, team = self.goal, self.product_team()
+        opening = g.opening
+        cause = "opening" if opening else ("pause_wrong" if g.wrong_pending else cause)
+        if not self._parallel:  # the prompt shows the pauses as they are now (in parallel: the loop's own update)
+            self.goal_pauses_update()
         notice = prompts.guidance_notice(g.given_text, g.text) if g.pending else ""
         g.pending = False
         before = self.hub_latest()
@@ -2675,16 +2856,23 @@ class Dispatcher:
             self.out("    the owner's guidance changed: goal check first")
         if cause == "goal_work_done":
             self.out("    goal work done: goal check before other work")
+        if cause == "opening":
+            self.out("    opening goal check: the order of work is set before work starts")
+        if cause == "pause_wrong":
+            self.out("    a pause condition went wrong: goal check before other work")
+        wrong = list(g.wrong_pending)
         checked, g.checked_at = g.checked_at, now_ts()
         r = self.session(team, prompts.goal_check_prompt(self.goal_for(team), notice, self.wip(),
                                                          workflow.finished_words(self.cfg.profiles_in_use()),
-                                                         self.goal_pauses_text()),
+                                                         self.goal_pauses_text(), opening=opening),
                          "goal", None,
                          json_schema=prompts.GOAL_SCHEMA)
         if r.outcome in ("usage_limit", "interrupted"):  # no verdict to judge: the check runs again
             g.checked_at = checked
             return None
         g.check_ended = now_ts()  # lifts the `goal check` waits (session-wait-holds-item D2)
+        g.opening = False
+        g.wrong_pending = [k for k in g.wrong_pending if k not in wrong]  # once per pause (D6)
         verdict = parse_goal_verdict(r)
         if verdict is None:
             self.log.write("goal_verdict_invalid", team=team, session=r.session_id, outcome=r.outcome,
@@ -2694,6 +2882,7 @@ class Dispatcher:
             g.last_verdict, g.verdict_at, g.verdict_carried = verdict, now_ts(), False
             if "paused" in verdict:  # the latest valid verdict replaces product's lists (paused-work D1)
                 g.product_paused = list(dict.fromkeys(verdict["paused"]))
+                g.pauses = [e for e in g.pauses if e.get("source") != "goal check"]  # they start anew (D4)
             if "goal_work" in verdict:
                 g.product_goal_work = list(dict.fromkeys(verdict["goal_work"]))
             self.goal_skips()  # goal.json shows the new lists
@@ -2708,7 +2897,8 @@ class Dispatcher:
             if verdict is not None and not moved:
                 self.goal_save()
                 return None
-        g.empty_continues = 0 if moved else g.empty_continues + 1
+        if not opening:  # the opening check runs before any work could move the hub (goal-ordering D1)
+            g.empty_continues = 0 if moved else g.empty_continues + 1
         self.goal_save()
         if g.empty_continues >= GOAL_STALL_LIMIT:
             return "stalled", f"{g.empty_continues} goal checks in a row brought no new handover or hub activity"
@@ -2722,7 +2912,11 @@ class Dispatcher:
         g.result = {"status": status, "reason": reason, "done": v.get("done", []), "left": v.get("left", []),
                     "escalated": self.goal_blocked_items(), "unescalated_denials": g.unescalated_denials,
                     "handovers": self.goal_handovers(),
-                    "paused": [{"handover": hid, **info} for hid, info in g.skipped.items()],
+                    "paused": [{"handover": hid, **{k: v for k, v in info.items() if k != "pause"}}
+                               for hid, info in g.skipped.items()],
+                    "lifted": [{"target": e["target"], "until": e["until"], "source": e["source"],
+                                "at": stamp(iso_ts(e["lifted"])) if e.get("lifted") else "?"}
+                               for e in g.pauses if e.get("state") == "lifted"],
                     "sessions": g.sessions, "duration_s": round(g.awake_s()), "slept_s": round(g.slept_s)}
         self.log.write("goal_result", **g.result)
         self.goal_save()
@@ -3281,8 +3475,8 @@ class Dispatcher:
                 self.goal_refresh()
             repos, handovers = self.busy()
             product_free = product is not None and self.repo_key(product) not in repos
-            if self.goal and self.goal.pending:  # changed guidance: a goal check before anything else
-                if product_free:
+            if self.goal and self.goal_first():  # opening check, changed guidance, a pause gone wrong: goal check first
+                if product_free and not self.goal_check_running():
                     self.launch("goal", product, None, self.goal_check)
                 else:
                     self.wait_workers(idle_wait)
@@ -3296,6 +3490,8 @@ class Dispatcher:
                 self.launch("answer", link["team"], hid, self.resume_with_answer, *answers[0], planned=planned)
                 continue
             cands = self.plan(held)
+            if self.goal and self.goal.wrong_pending:  # a pause went wrong: a goal check first (goal-ordering D6)
+                continue
             if self.goal_work_done(cands, repos, handovers):  # a goal check before other work (paused-work D5)
                 if product_free:
                     self.launch("goal", product, None, self.goal_check, "goal_work_done")
@@ -3367,11 +3563,13 @@ class Dispatcher:
             self.review_step()  # reviewer-team-kind R2, R3
             if self.goal:
                 self.goal_refresh()
-            guidance = bool(self.goal and self.goal.pending)  # changed guidance: a goal check before anything else
+            guidance = bool(self.goal and self.goal_first())  # opening, changed guidance, pause gone wrong: goal check
             answers = [] if guidance else self.owner_answers(notify=True)  # an answer goes before new candidates
             cands = [] if answers or guidance else self.plan(held)
             cand = sel.pick(cands)
             goal_cause = None
+            if cand is not None and self.goal and self.goal.wrong_pending:  # goal-ordering D6
+                cand = None
             if cand is not None and self.goal_work_done(cands):  # a goal check before other work (paused-work D5)
                 cand, goal_cause = None, "goal_work_done"
             cause = None
@@ -4055,6 +4253,9 @@ def goal_report(g: GoalRun, team: str | None) -> str:
     if res.get("paused"):
         lines += ["", "## Paused (not run)", ""]
         lines += [f"- {x['handover']} ({x['team']}, {x['phase']}): {x['reason']}" for x in res["paused"]]
+    if res.get("lifted"):
+        lines += ["", "## Pauses lifted during the run", ""]
+        lines += [f"- {x['target']} ({x['until']}; {x['source']}) at {x['at']}" for x in res["lifted"]]
     if res["handovers"]:
         lines += ["", f"## Handovers sent by {team} during the run", ""]
         lines += [f"- {h['id']} ({h.get('status')}): {h.get('title')}" for h in res["handovers"]]
@@ -4287,14 +4488,49 @@ def goal_status(cfg: config_mod.Config) -> list[str]:
     if info.get("status") != "running" or not pid_alive(pid):
         return []
     paused = info.get("paused") if isinstance(info.get("paused"), dict) else {}
+    pauses = [e for e in info.get("pauses") or [] if isinstance(e, dict)] if isinstance(info.get("pauses"), list) else []
     lines = [f"Goal run: running ({info.get('path')})"]
-    if not paused:
+    if not paused and not pauses:
         return lines + ["  Paused by goal: none"]
     lines.append("  Paused by goal (no session while the goal runs):")
     for hid, source in paused.items():
-        reason = sel.WRAPPED_REASON if source == "wrap-up" else sel.PAUSED_REASON
+        reason = sel.WRAPPED_REASON if source == "wrap-up" else item_pause_reason(hid, source, pauses)
         lines.append(f"    {hid}: {reason} ({source})")
-    return lines
+    return lines + ["    " + x for x in pause_view_lines(pauses)]
+
+
+def item_pause_reason(hid: str, source: str, pauses: list[dict]) -> str:
+    """`paused by goal [until <condition>]` of an item from the stored pauses (goal-ordering-holds-and-lifts D7)."""
+    for e in pauses:
+        if e.get("source") == source and e.get("state") != "lifted" and not str(e.get("target", "")).startswith(
+                "team ") and hid in sel.handover_ids(str(e.get("target", ""))):
+            return Dispatcher.pause_reason(e)
+    return sel.PAUSED_REASON
+
+
+def pause_view_lines(pauses: list[dict]) -> list[str]:
+    """One line per pause with a condition, of a team, or not active: `team app (except goal work) until HO-… closed
+    since HH:MM (goal file)` and its state (goal-ordering-holds-and-lifts D7)."""
+    out = []
+    for e in pauses:
+        target, until, state = str(e.get("target", "")), e.get("until"), e.get("state") or "active"
+        team = target.startswith("team ")
+        if not (until or team or state != "active"):
+            continue  # a plain item pause: already in the item list
+        try:
+            since = f" since {stamp(iso_ts(e['since']))}" if e.get("since") else ""
+        except (ValueError, TypeError):
+            since = ""
+        text = "pause " + target + (" (except goal work)" if team else "") + (f" until {until}" if until else "")
+        what = {"active": "", "lifted": "; lifted", "invalid": "; invalid", "wrong": "; went wrong"}.get(state, "")
+        if state == "lifted" and e.get("lifted"):
+            try:
+                what += f" at {stamp(iso_ts(e['lifted']))}"
+            except (ValueError, TypeError):
+                pass
+        detail = f": {e['detail']}" if state in ("invalid", "wrong") and e.get("detail") else ""
+        out.append(f"{text}{since} ({e.get('source')}{what}{detail})")
+    return out
 
 
 def dry_run(d: Dispatcher) -> int:
@@ -4359,6 +4595,13 @@ def dry_run(d: Dispatcher) -> int:
               f"the goal text is added to every prompt of {d.product_team()}.")
         for line in paused_lines(d):
             print(line)
+        # every goal run opens with a goal check; the next steps depend on its verdict (goal-ordering D1)
+        print(f"Would start: the opening goal check in {d.product_team()}, before any other step "
+              f"({len(cands)} candidate{'' if len(cands) == 1 else 's'} waiting); the next steps depend on its "
+              "verdict.\nPrompt:\n"
+              + prompts.goal_check_prompt(d.goal.text, finished=workflow.finished_words(d.cfg.profiles_in_use()),
+                                          pauses=d.goal_pauses_text(), opening=True))
+        return 0
     if not cands:
         print("Nothing to do: no selectable candidate.")
         if d.goal:
@@ -4387,17 +4630,20 @@ def dry_run(d: Dispatcher) -> int:
     return 0
 
 
-def paused_lines(d: Dispatcher) -> list[str]:
-    """Dry-run: the items the goal run would give no session (goal-run-keeps-paused-work-paused D6)."""
-    skips, _ = d.goal_skips()
-    if not skips:
+def paused_lines(d: Dispatcher, g: GoalRun | None = None) -> list[str]:
+    """Dry-run and plan: the items the goal run would give no session (goal-run-keeps-paused-work-paused D6) and its
+    pauses with conditions (goal-ordering-holds-and-lifts D7); read only."""
+    g = g or d.goal
+    skips, _ = d.goal_skips(g)
+    views = pause_view_lines(g.pauses)
+    if not skips and not views:
         return []
     out = ["Paused by goal:"]
     for hid, (reason, source) in skips.items():
         rec = d.state.get(hid) or {}
         out.append(f"  {d.item_team(hid) or '?':<20} {hid}  {short_title(rec.get('title') or '', 50)} "
                    f"({reason}; {source})")
-    return out
+    return out + ["  " + x for x in views]
 
 
 def parallel_line(d: Dispatcher, cands: list[sel.Candidate]) -> str:
@@ -4457,9 +4703,12 @@ def plan_run(d: Dispatcher, steps: int, goal: GoalRun | None, max_sessions: int 
         print(line)
     print("Plan (if every step succeeds):")
     first = None
-    if goal and Dispatcher.unseen_guidance(goal, d.previous_goal(goal)):
+    if goal:  # every goal run opens with a goal check (goal-ordering-holds-and-lifts D1)
+        unseen = Dispatcher.unseen_guidance(goal, d.previous_goal(goal))
         first = (d.product_team(), "goal check", None, "",
-                 "the product team has not received the goal's latest guidance; the next steps depend on its verdict")
+                 "every goal run opens with a goal check of the product team"
+                 + (", which also carries the goal's latest guidance" if unseen else "")
+                 + "; the next steps depend on its verdict")
     elif answers := d.owner_answers():
         hid, link, event, _ = answers[0]
         first = (link["team"], link.get("phase") or "apply", hid, (d.state.get(hid) or {}).get("title") or "",
@@ -4467,6 +4716,10 @@ def plan_run(d: Dispatcher, steps: int, goal: GoalRun | None, max_sessions: int 
                  f"{link['handover']}; the next steps depend on that session")
     if first:
         print(plan_line(1, *first[:4]))
+        if goal:  # the goal run's paused work and pauses, read only (paused-work D6, goal-ordering D7)
+            Dispatcher.carry_verdict(goal, d.previous_goal(goal))
+            for line in paused_lines(d, goal):
+                print(line)
         print(f"Stops: {first[4]}.")
         print(PLAN_ASSUMES)
         return 0
@@ -4479,12 +4732,7 @@ def plan_run(d: Dispatcher, steps: int, goal: GoalRun | None, max_sessions: int 
     d.condition_waits(inboxes, shows, dry=True)  # read only (session-wait-holds-item D8)
     cond_waits = {w["handover"]: w for w in d._condition_waits}
     gates = sel.review_gates(teams, d.cfg.review_map(), inboxes, shows, scan[0], d.state.records)
-    paused, work = None, frozenset()
-    if goal:  # the goal run's paused and goal work, read only (goal-run-keeps-paused-work-paused D6)
-        d._sent_scan = scan[0]
-        Dispatcher.carry_verdict(goal, d.previous_goal(goal))
-        skips, work = d.goal_skips(goal)
-        paused = {hid: reason for hid, (reason, _) in skips.items()}
+    paused, work = None, frozenset()  # a goal run's plan stops at its opening goal check (goal-ordering D1, D7)
     f = forecast.simulate(teams, inboxes, shows, d.state.records, held, steps, now_ts(), goal=goal is not None,
                           idle_ask=d.cfg.idle_ask, product=d.product_team(), skip=escalating,
                           phases=d.cfg.team_phases(), paused=paused, goal_work=work,

@@ -159,6 +159,7 @@ def test_goal_report_lists_denials_of_a_decision_request_session(env):
     path.write_text("Finish B-1.", encoding="utf-8")
     d, _ = setup(env)
     d.start_goal(GoalRun(path, "Finish B-1.", 1, 12))
+    d.goal.opening = False  # the opening goal check is not under test here (goal-ordering-holds-and-lifts D1)
     env.set_claude([session(comment(ASK), denials=[MODE])])
     d.loop()
     [x] = log_events(env, "goal_result")[0]["unescalated_denials"]

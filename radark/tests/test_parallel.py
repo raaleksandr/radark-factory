@@ -415,6 +415,7 @@ def test_goal_max_sessions_stops_new_starts(env):
     path.write_text("Finish it.", encoding="utf-8")
     d = disp(env)
     d.start_goal(GoalRun(path, "Finish it.", 2, 12))
+    d.goal.opening = False  # the opening goal check is not under test here (goal-ordering-holds-and-lifts D1)
     env.set_claude({"app": [{"steps": [START, {"wait_for": f(env, "backend.started")}], "result": DONE}],
                     "backend": [{"steps": [START, {"touch": f(env, "backend.started")}], "result": DONE}]})
     assert d.loop() == hm.GOAL_EXIT["limit"]
@@ -487,6 +488,7 @@ def test_goal_check_names_work_not_yet_in_session(env):
                                  "result": goal_verdict("continue", "in progress")}]})
     d = disp(env)
     d.start_goal(GoalRun(path, "Finish B.", 40, 12))
+    d.goal.opening = False  # the opening goal check is not under test here (goal-ordering-holds-and-lifts D1)
     held = hold_before_session(d, Path(f(env, "goal.started")))
     d.loop()
     assert not held["timeout"]
@@ -514,6 +516,7 @@ def test_goal_complete_while_a_session_runs(env):
                                  "result": goal_verdict("complete", "all done")}]})
     d = disp(env)
     d.start_goal(GoalRun(path, "Finish B.", 40, 12))
+    d.goal.opening = False  # the opening goal check is not under test here (goal-ordering-holds-and-lifts D1)
     assert d.loop() == 0
     events = [e["event"] for e in log_events(env) if e["event"] in ("session_end", "goal_result", "goal_verdict")]
     assert events[-1] == "goal_result" and events.count("session_end") == 2
@@ -533,6 +536,7 @@ def test_no_repeated_goal_check_while_waiting(env):
                                  "result": goal_verdict("continue", "in progress")}]})
     d = disp(env)
     d.start_goal(GoalRun(path, "Finish B.", 40, 12))
+    d.goal.opening = False  # the opening goal check is not under test here (goal-ordering-holds-and-lifts D1)
     d.loop()
     assert [e["team"] for e in log_events(env, "session_start")] == ["backend", "product"]
     assert d.goal.empty_continues == 0  # waiting for running work is no stall

@@ -792,9 +792,40 @@ def _ids_text(ids) -> str:
     return ", ".join(ids) if ids else "(none)"
 
 
-def paused_block(paused: dict[str, str] | None, goal_work: list[str] | None, held: list[str] | None) -> str:
+def _pause_lines(pauses: list[dict] | None, wrong: list[str] | None) -> str:
+    """The pauses with a condition or of a team, lifted, invalid and gone-wrong ones (goal-ordering-holds-and-lifts
+    D5-D7)."""
+    pauses = [e for e in pauses or [] if isinstance(e, dict)]
+    if not pauses:
+        return ""
+
+    def of(state, extra=lambda e: True):
+        return [e for e in pauses if e.get("state") == state and extra(e)]
+
+    def text(items, detail=False):
+        return "; ".join(f"`{e.get('key')}` ({e.get('source')})" + (f": {e.get('detail')}" if detail else "")
+                         for e in items) if items else "none"
+    active = of("active", lambda e: e.get("until") or str(e.get("target", "")).startswith("team "))
+    gone = of("wrong")
+    out = (f"- Pauses with an end or of a team: {text(active)}\n"
+           f"- Pauses lifted in this run: {text(of('lifted'))}\n"
+           "- Invalid pause conditions (held without an end until fixed; an unknown team holds nothing): "
+           f"{text(of('invalid'), True)}\n"
+           f"- Pauses whose condition went wrong (still held): {text(gone, True)}\n")
+    if any(e.get("key") in (wrong or []) for e in gone):
+        out += ("A pause condition went wrong, so this goal check runs before other work. For a pause of your last "
+                "verdict, return a new `paused` list (drop the pause or change its condition). A pause of the goal "
+                "file only the owner can change: if the order of work cannot proceed without that, return `blocked` "
+                "with the reason.\n")
+    return out
+
+
+def paused_block(paused: dict[str, str] | None, goal_work: list[str] | None, held: list[str] | None,
+                 pauses: list[dict] | None = None, wrong: list[str] | None = None) -> str:
     """What `paused` and `goal_work` mean, the current lists and the request for complete lists
-    (goal-run-keeps-paused-work-paused D7). paused: handover ID -> source (`goal file` or `goal check`)."""
+    (goal-run-keeps-paused-work-paused D7). paused: handover ID -> source (`goal file` or `goal check`);
+    pauses: the run's pause records (condition, source, state), wrong: keys of pauses gone wrong that this check
+    is for (goal-ordering-holds-and-lifts D7)."""
     paused = paused or {}
     by_owner = [i for i, src in paused.items() if src == "goal file"]
     by_check = [i for i, src in paused.items() if src != "goal file"]
@@ -806,21 +837,35 @@ def paused_block(paused: dict[str, str] | None, goal_work: list[str] | None, hel
         "this goal runs, e.g. because the goal says to pause the other work) and `goal_work` (handovers that belong "
         "to the goal, e.g. follow-ups between teams). Items the owner wrapped up are not resumed unless they are goal "
         "work. A pause wins over a goal-work mention.\n"
+        "A pause may end by itself: `<handover IDs> until <condition>`, or `team <team>[, <team>] until <condition>` "
+        "for every item of that team that is not goal work (the team's goal work still runs); `until` is optional. "
+        "Conditions: `<handover ID> closed`, `<handover ID> finished` (or `done`: every part finished), "
+        "`time <YYYY-MM-DD>T<HH:MM>` (local time), `goal check` (until the next goal check ends). The dispatcher "
+        "lifts a pause when its condition holds; IDs after `until` are the condition, not paused.\n"
         f"- Paused by the goal file: {_ids_text(by_owner)}\n"
         f"- Paused by your last verdict: {_ids_text(by_check)}\n"
-        f"- Goal work: {_ids_text(goal_work)}\n"
+        + _pause_lines(pauses, wrong)
+        + f"- Goal work: {_ids_text(goal_work)}\n"
         f"- Held because the owner wrapped them up (not goal work): {_ids_text(held)}\n"
-        "Return the complete `paused` and `goal_work` lists of full handover IDs in every verdict (an empty list "
-        "clears yours; the goal file's pauses stay until the owner removes the line).\n\n"
+        "Return the complete `paused` and `goal_work` lists in every verdict: `paused` as strings in the pause "
+        "syntax above (a plain full handover ID pauses it for the whole run), `goal_work` as full handover IDs (an "
+        "empty list clears yours; the goal file's pauses stay until the owner removes the line).\n\n"
     )
 
 
+OPENING_CHECK = ("This is the first goal check of this run: before any work starts, return `paused` / `goal_work` "
+                 "for the order the goal states.\n\n")
+
+
 def goal_check_prompt(goal: str, notice: str = "", running: list[dict] | None = None,
-                      finished: str = "closed handovers, archived OpenSpec changes", pauses: str = "") -> str:
+                      finished: str = "closed handovers, archived OpenSpec changes", pauses: str = "",
+                      opening: bool = False) -> str:
     """`finished`: the finished work of the profiles in use (`workflow.finished_words`, workflow-profiles D8);
-    `pauses`: the `paused_block` of the run (paused-work D7)."""
+    `pauses`: the `paused_block` of the run (paused-work D7); `opening`: the run's first goal check, before any work
+    (goal-ordering-holds-and-lifts D1)."""
     return _with_rule(
-        _HUB + "Goal check: the owner started a goal run, and no team has work waiting now.\n\n"
+        _HUB + ("Goal check: the owner started a goal run.\n\n" + OPENING_CHECK if opening else
+                "Goal check: the owner started a goal run, and no team has work waiting now.\n\n")
         + work_in_progress(running) + notice + pauses
         + "Compare the goal below with the hub (your handovers and their results), the backlog and what the "
         f"teams have finished so far ({finished}). " + GOAL_ONLY_THIS_RUN + " Then:\n"

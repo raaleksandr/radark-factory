@@ -303,7 +303,8 @@ def test_plan_lists_paused_items(env, capsys):
     assert main(["--config", str(env.config_path), "plan", "--goal", str(path)]) == 0
     out = capsys.readouterr().out
     steps = [x for x in out.splitlines() if x.lstrip()[:2].rstrip(".").isdigit()]
-    assert steps and not any(X in x for x in steps) and Y in steps[0]
+    assert steps and not any(X in x for x in steps)
+    assert len(steps) == 1 and "goal check" in steps[0]  # a goal run opens with a goal check (goal-ordering D1)
     assert "Paused by goal:" in out and f"{X}" in out.split("Paused by goal:")[1]
     assert env.claude_calls() == []
 
@@ -314,7 +315,7 @@ def test_dry_run_lists_paused_items_and_writes_no_goal_record(env, capsys):
     assert main(["--config", str(env.config_path), "run", "--dry-run", "--goal", str(path)]) == 0
     out = capsys.readouterr().out
     assert "Paused by goal:" in out and f"{X}" in out and "(paused by goal; goal file)" in out
-    assert f"Would start: backend" in out
+    assert "Would start: the opening goal check in product" in out  # goal-ordering-holds-and-lifts D1
     assert not (env.root / "run" / "goal.json").exists() and log_events(env, "goal_paused_skip") == []
 
 

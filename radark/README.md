@@ -539,6 +539,11 @@ prompt in plain text or Markdown: which backlog work, what counts as done, and a
 "do not change the pricing page"). A missing or empty file, or `--goal` with `--once`, is refused (exit 2) before
 any session.
 
+- **Opening goal check:** every goal run starts with a goal check of the product team, before owner answers, work
+  items, reviews and archives, even when work is waiting (`goal_check` with `cause: "opening"`), so the product team
+  returns `paused` / `goal_work` for the order the goal states before any work starts. It also carries guidance not
+  yet received (one session), counts toward `max_sessions` and not toward `stalled`; without a valid verdict the run
+  goes on with the goal file's pauses; cut by the usage limit or interrupted, it runs again first.
 - Work items run exactly as in a normal run. When no candidate is left, the product team (the `[triage]` team, else
   the first `product` team) gets a **goal check** instead of the idle ask: compare the goal with the hub, the backlog
   and the results, hand over the next goal item (one item per handover) or report the goal met or blocked. Verdict
@@ -552,8 +557,28 @@ any session.
   - you write a line `Paused: <full handover IDs>` in the goal file (after an optional `-` or `*` list mark, any
     case), e.g. `Paused: HO-20261130-cd34, HO-20261129-ef56`, or append one during the run with
     `python -m radark note "Paused: HO-20261130-cd34"`; deleting the line removes the pause before the next step;
-  - the product team returns the optional lists `paused` and `goal_work` (handover IDs) in its goal-check verdict;
-    the latest valid verdict replaces its earlier lists, a verdict without a list keeps it.
+  - the product team returns the optional lists `paused` (strings in the same syntax, without `Paused:`; a plain ID
+    pauses it for the whole run) and `goal_work` (handover IDs) in its goal-check verdict; the latest valid verdict
+    replaces its earlier lists, a verdict without a list keeps it.
+
+  **Pause a team, and pauses that lift by themselves.** `Paused: team app[, backend] [except goal work]` holds every
+  item of those teams that is **not goal work** (the team's goal work still runs; `except goal work` may be written and
+  means the same); other teams' sessions on the same handover, goal checks and triage are not affected. Any pause may
+  end with `until <condition>`, in the grammar of a session's `WAITING:` line: `<handover ID> closed`,
+  `<handover ID> finished` (or `done`), `time <YYYY-MM-DD>T<HH:MM>` (local time), `goal check` (the next goal check
+  ends). Examples: `Paused: team app until HO-20261203-cd34 closed` (app waits for backend's build task),
+  `Paused: HO-20261203-ef56 until time 2026-12-04T09:00`, verdict `"HO-20261203-ef56 until goal check"`. IDs after
+  `until` are the condition: neither paused nor goal work. Before each selection the dispatcher evaluates every
+  active pause; when the condition holds it lifts the pause for the rest of the run (`HH:MM  pause lifted: team app
+  (HO-20261203-cd34 closed)`, `goal_pause_lifted`), also at once when it already holds. A goal-file pause starts when
+  its line is first seen and stays lifted while the line is unchanged; a verdict pause starts when its goal check
+  ended and is replaced by the next verdict's list. A failing hub call keeps the pause for that check. An **invalid**
+  condition (no known form, a short or unknown ID, a handover the pause itself holds) is reported once
+  (`invalid pause condition (goal file): …; held without an end until it is fixed`, `goal_pause_invalid`) and in
+  every goal-check prompt, and holds as a plain pause; a pause of an unknown team holds nothing. A condition that
+  **goes wrong** (the awaited handover declined, or closed with an unfinished part) is not lifted: `pause went wrong:
+  …`, `goal_pause_wrong`, and the next step is a goal check (`cause: "pause_wrong"`) that names it — the product team
+  returns a new `paused` list for its own pause; a goal-file pause only you can change, so it may report `blocked`.
 
   Short IDs are not resolved. An item is **goal work** when its ID appears in the goal text outside `Paused:` lines,
   is in the verdict's `goal_work` list or in one of its `done` / `left` elements, or is a handover the product team
@@ -564,12 +589,16 @@ any session.
   other work (`    goal work done: goal check before other work`, `goal_check` with `cause: "goal_work_done"`), so a
   `complete` verdict ends the run without starting other work; `continue` lets the other candidates run. Paused items
   are no candidates, so a goal check also runs when only paused work is left. Each skipped item gets one console line
-  `HH:MM  skip app HO-… (apply): paused by goal` (or `wrapped up by the owner, not goal work`) and one
-  `goal_paused_skip` event (team, handover, phase, reason, source `goal file` / `goal check` / `wrap-up`), again only
-  after it was runnable in between. The goal-check prompt lists the paused, goal-work and held items and asks for the
-  complete lists; `goal.json` records `paused` (ID → source) and `goal_work`; `plan --goal` and `run --dry-run
-  --goal` list them under `Paused by goal:` instead of as steps; `status` shows them for a running goal run; the
-  report has a `Paused (not run)` section. Nothing of this applies without a goal file.
+  `HH:MM  skip app HO-… (apply): paused by goal` (`paused by goal until HO-… closed` with a condition, or `wrapped up
+  by the owner, not goal work`) and one `goal_paused_skip` event (team, handover, phase, reason, source `goal file` /
+  `goal check` / `wrap-up`, `until`, and `pause: "team app"` for a team pause), again only after it was runnable in
+  between. The goal-check prompt lists the paused, goal-work and held items, the pauses with their conditions, the
+  lifted, invalid and gone-wrong ones, explains the syntax and asks for the complete lists; `goal.json` records
+  `paused` (ID → source), `goal_work` and `pauses` (key, source, target, until, since, state `active` / `lifted` /
+  `invalid` / `wrong`, detail); `plan --goal` and `run --dry-run --goal` stop at the opening goal check and list the
+  paused items and the pauses (`pause team app (except goal work) until HO-… closed since HH:MM (goal file)`) under
+  `Paused by goal:`; `status` shows them for a running goal run; the report has a `Paused (not run)` section with
+  conditions and a `Pauses lifted during the run` section. Nothing of this applies without a goal file.
 - The goal text is added to every product-team prompt (act, review, triage consultation, goal check) before the
   standing rule; technical prompts are unchanged (they get the goal through the product team's handovers).
 - **Steering:** edit the goal file or run `python -m radark note "<text>"` from a second console (it appends
@@ -596,7 +625,7 @@ any session.
   `end time 2026-10-30 07:00 reached`; with `--max-hours` as well, whichever comes first ends the run (`--until` counts
   sleep of the computer, `--max-hours` does not); `goal_start` records `until` and `until_strict`. In a console the dispatcher then waits with
   "Press any key to exit" (also for a `.cmd` started by double-click); `--no-wait` or a non-console stdin exits at once.
-- `run --dry-run --goal <file>` prints the goal-check prompt when no candidate is left. A goal run is not resumed
+- `run --dry-run --goal <file>` prints the opening goal-check prompt (every goal run starts with it). A goal run is not resumed
   after a restart: a new `run --goal` with the same file continues over the same hub state.
 - **A goal binds only its run.** The goal check says that only this run's goal sets the order of work and that
   goals of earlier runs have ended. In a run without a goal, every fresh product-team prompt (idle ask, review, act,

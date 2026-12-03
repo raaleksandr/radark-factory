@@ -30,10 +30,13 @@ def goal_file(env, text=GOAL) -> Path:
     return path
 
 
-def goal_disp(env, lines=None, max_sessions=40, max_hours=12, text=GOAL):
+def goal_disp(env, lines=None, max_sessions=40, max_hours=12, text=GOAL, opening=False):
+    """A started goal run. `opening`: keep its opening goal check (goal-ordering-holds-and-lifts D1); off by default,
+    since these tests are about the steps after it (the opening check: test_goal_pause_until.py)."""
     d = Dispatcher(env.cfg(), out=(lines.append if lines is not None else (lambda *a: None)))
     path = goal_file(env, text)
     d.start_goal(GoalRun(path, path.read_text(encoding="utf-8"), max_sessions, max_hours))
+    d.goal.opening = opening
     return d
 
 
@@ -289,6 +292,7 @@ def test_unchanged_goal_file_keeps_the_normal_selection(env):
     limit_run(env)
     env.set_claude([{"steps": [START], "result": {"result": "Working."}}])
     d = next_run(env, max_sessions=1)
+    d.goal.opening = False  # only carried guidance is under test here (the opening check: test_goal_pause_until.py)
     assert not d.goal.pending and d.loop() == 6
     assert cwd_team(env.claude_calls()[1]) == "app"
     assert log_events(env, "goal_guidance_carried") == []
@@ -302,6 +306,7 @@ def test_other_goal_file_keeps_the_normal_selection(env):
     env.set_claude([{"steps": [START], "result": {"result": "Working."}}])
     d = Dispatcher(env.cfg(), out=lambda *a: None)
     d.start_goal(GoalRun(other, "Another goal.", 1, 12))
+    d.goal.opening = False  # only carried guidance is under test here (the opening check: test_goal_pause_until.py)
     assert not d.goal.pending and d.loop() == 6
     assert cwd_team(env.claude_calls()[1]) == "app"
 
@@ -409,7 +414,7 @@ def test_duration_limit_and_stop(env):
 def test_dry_run_prints_goal_check(env, capsys):
     assert main(["--config", str(env.config_path), "run", "--dry-run", "--goal", str(goal_file(env))]) == 0
     out = capsys.readouterr().out
-    assert "would run a goal check in product" in out and "Do not change the pricing page." in out
+    assert "Would start: the opening goal check in product" in out and "Do not change the pricing page." in out
     assert [c for c in env.claude_calls() if c["argv"] != ["--version"]] == []
 
 

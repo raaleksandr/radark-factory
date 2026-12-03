@@ -162,6 +162,7 @@ def test_goal_run_ends_with_limit(env, monkeypatch):
     d = disp(env, until=clock.t + 600)
     after_session(d, clock, 900)
     d.start_goal(GoalRun(goal_file(env), "Finish B-1.", 40, 12))
+    d.goal.opening = False  # the opening goal check is not under test here (goal-ordering-holds-and-lifts D1)
     assert d.loop() == 6
     assert len(env.claude_calls()) == 1
     at = dt.datetime.fromtimestamp(d.until)

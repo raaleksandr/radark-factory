@@ -132,6 +132,11 @@ class GoalRun:
     goal_work: list = field(default_factory=list)  # goal-work handover IDs, as last computed (goal.json)
     noticed: set = field(default_factory=set)  # skipped items whose console line is shown
     skipped: dict = field(default_factory=dict)  # handover ID -> {team, phase, reason}: not run, for the report
+    # pauses with an end condition (goal-ordering-holds-and-lifts D1, D4, D6)
+    opening: bool = False  # the run's opening goal check has not run yet
+    pauses: list = field(default_factory=list)  # {key, source, target, until, since, state, detail[, lifted]}
+    wrong_pending: list = field(default_factory=list)  # keys of pauses gone wrong: the next step is a goal check
+    pause_noticed: set = field(default_factory=set)  # (source, key) of invalid pauses whose console line is shown
 
     def __post_init__(self):
         self.given_text = self.given_text or self.text
@@ -150,7 +155,7 @@ class GoalRun:
                 "empty_continues": self.empty_continues, "guidance_pending": self.pending, "given_text": self.given_text,
                 "last_verdict": self.last_verdict, "last_verdict_at": self.verdict_at, "result": self.result,
                 "paused": self.paused, "goal_work": self.goal_work, "product_paused": self.product_paused,
-                "product_goal_work": self.product_goal_work,
+                "product_goal_work": self.product_goal_work, "pauses": self.pauses,
                 **({"ended": self.ended} if self.ended else {}), "pid": os.getpid()}
 
 
