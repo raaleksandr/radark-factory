@@ -161,6 +161,9 @@ class Work:
         self.cleanup_pending: str | None = None  # key of the ended goal named in the prompt being built (D2)
         self.running_id: str | None = None  # its entry in state.meta["running"]
         self.info: dict | None = None  # team, handover, phase (and title) of its session now running
+        # team, handover, phase (and title) of the work it was launched for: work in progress from the launch on,
+        # also before its session starts and between two of its sessions (wip-names-starting-work D1)
+        self.planned: dict | None = None
         self.thread: threading.Thread | None = None
         self.done, self.result, self.error = False, None, None
 
@@ -252,9 +255,20 @@ class Dispatcher:
         return None if not infos else infos[0] if len(infos) == 1 else infos
 
     def wip(self) -> list[dict]:
-        """Sessions of other workers running now, for the idle ask and the goal check (D3)."""
-        mine = id(self.ctx())
-        return [info for key, info in self._sessions.items() if key != mine]
+        """Work in progress of the other workers, for the idle ask and the goal check (D3): every live worker in
+        launch order with its running session, else the work it was launched for (wip-names-starting-work D2);
+        sessions of no worker (the serial path) as before."""
+        mine = self.ctx()
+        out, seen = [], set()
+        for w in list(self.workers):
+            seen.add(id(w))
+            if w is mine or w.done:
+                continue
+            info = w.info if id(w) in self._sessions else None
+            if info or w.planned:
+                out.append(info or w.planned)
+        out += [info for key, info in self._sessions.items() if key != id(mine) and key not in seen]
+        return out
 
     def repo_key(self, team: str) -> str:
         """A team's repository as a comparable key: two teams sharing one repository are one (D2)."""
@@ -2966,21 +2980,29 @@ class Dispatcher:
     def path_key(path) -> str:
         return os.path.normcase(str(Path(path).resolve()))
 
-    def launch(self, kind: str, team: str, handover: str | None, fn, *args) -> None:
+    def launch(self, kind: str, team: str, handover: str | None, fn, *args, planned: dict | None = None) -> None:
         """Start a worker once a machine session slot is taken; else wait for one (machine-wide D7)."""
         slot = self.machine_slot()
         if slot is None:
             self.wait_workers(self.machine_nap_s())
             return
-        self.start_work(kind, team, handover, fn, *args, slot=slot)
+        self.start_work(kind, team, handover, fn, *args, slot=slot, planned=planned)
 
-    def start_work(self, kind: str, team: str, handover: str | None, fn, *args, slot=None) -> Work:
+    @staticmethod
+    def planned_info(team: str, handover: str, phase: str, title: str | None) -> dict:
+        """The work-in-progress record of a launched work (wip-names-starting-work D1)."""
+        return {"team": team, "handover": handover, "phase": phase, **({"title": title} if title else {})}
+
+    def start_work(self, kind: str, team: str, handover: str | None, fn, *args, slot=None,
+                   planned: dict | None = None) -> Work:
         """Start a worker thread that runs `fn(*args)` to its end with its own runner (D1); `slot`, the machine
-        session slot it holds, is released after the step has been processed."""
+        session slot it holds, is released after the step has been processed; `planned`: the work it is launched
+        for, named as work in progress until it ends (wip-names-starting-work D1)."""
         runner = self.runners.get(team)
         if runner is None:
             runner = self.runners[team] = self.runner_factory(self.cfg)
         work = Work(kind, team, self.repo_key(team), handover, runner)
+        work.planned = planned
         self._started_once = True
 
         def body() -> None:
@@ -3159,7 +3181,10 @@ class Dispatcher:
             answers = [a for a in self.owner_answers(notify=True)
                        if a[0] not in handovers and self.repo_key(a[1]["team"]) not in repos]
             if answers:
-                self.launch("answer", answers[0][1]["team"], answers[0][0], self.resume_with_answer, *answers[0])
+                hid, link = answers[0][0], answers[0][1]
+                planned = self.planned_info(link["team"], hid, link.get("phase") or "apply",
+                                            (self.state.get(hid) or {}).get("title"))
+                self.launch("answer", link["team"], hid, self.resume_with_answer, *answers[0], planned=planned)
                 continue
             cands = self.plan(held)
             if self.goal_work_done(cands, repos, handovers):  # a goal check before other work (paused-work D5)
@@ -3171,7 +3196,8 @@ class Dispatcher:
             free = [c for c in cands if not any(self.path_key(p) in repos for p in self.cfg.readonly_repos(c.team))]
             cand = sel.pick_free(free, repos, handovers, {t.id: self.repo_key(t.id) for t in self.cfg.teams})
             if cand is not None:
-                self.launch("work", cand.team, cand.handover, self.run_candidate, cand)
+                self.launch("work", cand.team, cand.handover, self.run_candidate, cand,
+                            planned=self.planned_info(cand.team, cand.handover, cand.phase, cand.title))
                 continue
             if product_free and self.goal:
                 if not self.workers or self._goal_wait_hub != self.hub_latest():

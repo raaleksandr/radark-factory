@@ -5,6 +5,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -436,6 +437,63 @@ def test_idle_ask_next_to_a_long_apply(env):
     idle = next(c for c in calls if c["env"]["HARNESS_TEAM"] == "product")
     assert f"Work in progress right now (other sessions are working on it): app {A}" in prompt_of(idle)
     assert starts_and_ends(env)[-1] == ("session_end", "app")
+
+
+def hold_before_session(d, path, within=30.0):
+    """Hold every work worker before its session (lock released) until `path` exists: forces the order where a
+    whole-hub step's prompt is built before that work's session has begun (wip-names-starting-work D3). A bounded
+    wait on a real condition; `held["timeout"]` records a missed order so the test fails instead of passing."""
+    held = {"timeout": False}
+    real = d.run_candidate
+
+    def wrapped(cand):
+        with d.lock.released():
+            end = time.monotonic() + within
+            while not path.exists():
+                if time.monotonic() > end:
+                    held["timeout"] = True
+                    break
+                time.sleep(0.02)
+        return real(cand)
+
+    d.run_candidate = wrapped
+    return held
+
+
+def test_idle_ask_names_work_not_yet_in_session(env):
+    parallel(env, extra="idle_ask = true\n")
+    env.set_hub({"inbox:app": {"action_required": [item(A, title="Long apply", last=NEW)]},
+                 f"show:{A}": show(A, created=NEW, title="Long apply")})
+    verdict = {"structured_output": {"verdict": "none", "reason": "nothing", "waiting_for_owner": []}}
+    env.set_claude({"app": [{"steps": [START], "result": DONE}],
+                    "product": [{"steps": [START, {"touch": f(env, "idle.started")}, stop(env)], "result": verdict}]})
+    d = disp(env)
+    held = hold_before_session(d, Path(f(env, "idle.started")))
+    assert d.loop() == 0
+    assert not held["timeout"]
+    idle = next(c for c in env.claude_calls() if c["env"]["HARNESS_TEAM"] == "product")
+    assert f"Work in progress right now (other sessions are working on it): app {A}" in prompt_of(idle)
+    assert [e["team"] for e in log_events(env, "session_start")] == ["product", "app"]  # the forced order
+    assert starts_and_ends(env)[-1] == ("session_end", "app")
+
+
+def test_goal_check_names_work_not_yet_in_session(env):
+    parallel(env)
+    env.set_hub({"inbox:backend": {"action_required": [item(B, last=OLD)]}, f"show:{B}": show(B)})
+    path = env.root / "goal.md"
+    path.write_text("Finish B.", encoding="utf-8")
+    env.set_claude({"backend": [{"steps": [START, stop(env)], "result": DONE}],
+                    "product": [{"steps": [START, {"touch": f(env, "goal.started")}],
+                                 "result": goal_verdict("continue", "in progress")}]})
+    d = disp(env)
+    d.start_goal(GoalRun(path, "Finish B.", 40, 12))
+    held = hold_before_session(d, Path(f(env, "goal.started")))
+    d.loop()
+    assert not held["timeout"]
+    assert [e["team"] for e in log_events(env, "session_start")] == ["product", "backend"]  # the forced order
+    check = next(c for c in env.claude_calls() if c["env"]["HARNESS_TEAM"] == "product")
+    assert f"backend {B}" in prompt_of(check)
+    assert d.goal.empty_continues == 0  # it ran next to work: waiting is no stall
 
 
 def test_idle_ask_without_running_work_has_no_section(env):
