@@ -42,7 +42,7 @@ def test_valid_reviewer_config(renv):
     assert cfg.review_map() == {"app": ["qa"]}
     assert cfg.readonly_repos("qa") == [cfg.team("app").repo] and cfg.readonly_repos("app") == []
     text = config_mod.summary(cfg, "9.9.9")
-    assert "reviewer" in text and "(reviews app)" in text and "Review: app -> qa (no focus, up to 3 rounds, readonly: strict)" in text
+    assert "reviewer" in text and "(reviews app)" in text and "Review: app -> qa (no focus, up to 3 rounds, readonly: strict, on early close: hold)" in text
 
 
 @pytest.mark.parametrize("reviews, extra, message", [
@@ -80,7 +80,7 @@ def test_review_keys_on_other_kinds_and_two_reviewers(tmp_path):  # two reviewer
 def test_check_command_shows_the_review_cycle(renv, capsys):
     assert main(["--config", str(renv.config_path), "check"]) == 0
     out = capsys.readouterr().out
-    assert "Configuration OK" in out and "(reviews app)" in out and "Review: app -> qa (no focus, up to 3 rounds, readonly: strict)" in out
+    assert "Configuration OK" in out and "(reviews app)" in out and "Review: app -> qa (no focus, up to 3 rounds, readonly: strict, on early close: hold)" in out
     assert renv.ho_calls() == []  # no hub
 
 
@@ -449,7 +449,7 @@ def test_dry_run_and_plan_show_the_review_step(renv, capsys):
     capsys.readouterr()
     assert main(["--config", str(renv.config_path), "dry-run"]) == 0
     out = capsys.readouterr().out
-    assert "Review: app -> qa (no focus, up to 3 rounds, readonly: strict)" in out
+    assert "Review: app -> qa (no focus, up to 3 rounds, readonly: strict, on early close: hold)" in out
     assert f"Held (waits for the reviewer's verdict): {H} (app) waits for the reviewer's verdict (qa, missing)" in out
     assert requests_sent(renv) == []  # a dry run sends nothing
     assert main(["--config", str(renv.config_path), "plan", "--steps", "2"]) == 0
@@ -535,7 +535,7 @@ def test_focus_from_a_profile_template_and_the_team_key_first(tmp_path):
     values = prompts.template_values(verdict_cand(), cfg.profile_of("qa"))
     assert config_mod.review_focus(cfg, "qa", values) == ("Check qa's change for HO-20261202-rq01.", "profile openspec")
     assert config_mod.review_focus(cfg, "security", values) == (SEC_FOCUS, "inline")  # team key before template
-    assert "qa (focus: profile openspec, up to 3 rounds, readonly: strict)" in config_mod.review_lines(cfg)[0]
+    assert "qa (focus: profile openspec, up to 3 rounds, readonly: strict, on early close: hold)" in config_mod.review_lines(cfg)[0]
     assert config_mod.review_notes(cfg) == []
 
 
@@ -803,8 +803,8 @@ def test_rb044_review_state_is_read_as_one_reviewers():
 
 # ---- 5.5 reporting and prediction
 
-LINE2 = ("Review: app -> qa (focus: qa-focus.md, up to 3 rounds, readonly: strict), security (focus: inline, up to 2 "
-         "rounds, readonly: strict)")
+LINE2 = ("Review: app -> qa (focus: qa-focus.md, up to 3 rounds, readonly: strict, on early close: hold), security (focus: inline, up to 2 "
+         "rounds, readonly: strict, on early close: hold)")
 
 
 def test_check_dry_run_and_start_summary_show_every_reviewer(two, capsys):
@@ -920,8 +920,8 @@ def test_checks_reviewer_changing_the_reviewed_repository_voids_the_verdict(env)
 
 # ---- 5.5 two reviewers with different modes
 
-LINE_MODES = ("Review: app -> qa (focus: qa-focus.md, up to 3 rounds, readonly: checks, 2 allowed), security (focus: "
-              "inline, up to 3 rounds, readonly: strict)")
+LINE_MODES = ("Review: app -> qa (focus: qa-focus.md, up to 3 rounds, readonly: checks, 2 allowed, on early close: hold), security (focus: "
+              "inline, up to 3 rounds, readonly: strict, on early close: hold)")
 
 
 @pytest.fixture

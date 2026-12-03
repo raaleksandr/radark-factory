@@ -419,7 +419,8 @@ class Dispatcher:
         if not reviews or self.dry:
             return
         sent = self.sent_now()
-        wrote = self.process_verdicts(sent, reviews)
+        wrote = self.early_closes(sent, reviews)  # before the verdicts: an unprocessed answer is still open (D1)
+        wrote = self.process_verdicts(sent, reviews) or wrote
         wrote = self.settle_reviews(reviews, fresh=wrote) or wrote
         wrote = self.request_reviews(sent, reviews) or wrote
         if wrote:
@@ -477,6 +478,8 @@ class Dispatcher:
             if not done_at:
                 continue
             entries = review_entries(rec)
+            if show.get("from") and rec.get("author") != show.get("from"):
+                rec["author"] = show["from"]  # the task's author, for the open-review rule (early-close D7)
             if sel.is_closed(show) and (not show.get("auto_close") or entries):
                 continue  # closed by its author: reviewed only when auto-closed at the done (R2)
             rng = None
@@ -575,10 +578,19 @@ class Dispatcher:
         except HoError as exc:
             self.problem(f"ho show {task} failed: {exc}")
             return False
+        on_task = True
         try:
             if not any(v["request"] == rid for v in sel.verdicts(task_show, worker)):
-                self.hub.comment(task, worker, sel.verdict_comment(reviewer, rnd, rid, verdict, reasons))
-            self.hub.close(rid, worker, f"Verdict {verdict}; recorded on {task} by the dispatcher.")
+                try:
+                    self.hub.comment(task, worker, sel.verdict_comment(reviewer, rnd, rid, verdict, reasons))
+                except HoError as exc:
+                    if not sel.is_closed(task_show):
+                        raise
+                    on_task = False  # `ho` refuses a comment on a closed handover (early-close A2)
+                    self.problem(f"{task} is closed and takes no comment ({exc}); the verdict of {rid} stays in "
+                                 "the review request and the run log")
+            self.hub.close(rid, worker, f"Verdict {verdict}; " + (f"recorded on {task} by the dispatcher." if on_task
+                           else f"{task} is closed; the verdict is kept in this request and the run log."))
         except HoError as exc:
             self.problem(f"could not record the verdict of {rid} on {task}: {exc}")
             return True
@@ -588,7 +600,10 @@ class Dispatcher:
         rec = self.state.get(task)
         if rec is not None:
             entries = review_entries(rec)
-            entries.setdefault(reviewer, {"request": rid, "round": rnd})["verdict"] = verdict
+            entry = entries.setdefault(reviewer, {"request": rid, "round": rnd})
+            entry["verdict"] = verdict
+            if entry.get("request") == rid:  # read by the early-close settlement when the task took no comment
+                entry.update(reasons=reasons, at=now_ts(), round=rnd)
             rec["reviews"] = entries
             rec.pop("review", None)
         self.state.save()
@@ -617,6 +632,11 @@ class Dispatcher:
             done_at = sel.latest_done(show, worker)
             if not done_at or rec.get("review_settled") == done_at:
                 continue
+            ec = rec.get("early_close")
+            if isinstance(ec, dict) and ec.get("done") == done_at:  # closed before its review (early-close D4)
+                if sel.early_close_held(rec):
+                    wrote = self.settle_early_close(hid, rec, show, worker, reviewers) or wrote
+                continue  # escalate / warn: the verdicts are commented only (D5)
             latest = {v["reviewer"]: v for v in sel.verdicts(show, worker) if v["at"] > done_at}
             if any(r not in latest for r in reviewers):
                 continue  # waits for every reviewer before a return (G3)
@@ -633,6 +653,227 @@ class Dispatcher:
                 rec["review_settled"] = done_at
             self.state.save()
         return wrote
+
+    # ---- a task closed before its review (early-close-waits-for-review)
+
+    def early_closes(self, sent: dict[str, list[dict]], reviews: dict[str, list[str]]) -> bool:
+        """Detect the tasks their author closed while a review of the latest `done` is open (D1): record the early
+        close once per `done` (also across a restart), one console line and `review_early_close` event, then handle
+        it by the strictest `on_early_close` of the open reviewers (D3): `hold` comments on each open request,
+        `escalate` asks the owner, `warn` only notes it for the author's next prompt (D4, D5). Returns whether the
+        hub changed."""
+        wrote = False
+        shows = (self._fetched or ({}, {}))[1]
+        for hid, rec in list(self.state.records.items()):
+            worker = rec.get("team")
+            reviewers = reviews.get(worker) or []
+            if not reviewers or rec.get("phase") != "done" or self.state.blocked(hid):
+                continue
+            show = shows.get(hid)
+            if show is None:
+                try:
+                    show = self.hub.show(hid)
+                except HoError as exc:
+                    self.problem(f"ho show {hid} failed: {exc}")
+                    continue
+            done_at = sel.latest_done(show, worker)
+            if not done_at or not sel.is_closed(show) or (rec.get("early_close") or {}).get("done") == done_at:
+                continue
+            opens = sel.open_reviews({**show, "id": hid}, worker, reviewers, sent.get(worker) or [],
+                                     self.state.records)
+            closes = [e for e in show.get("events", []) if e.get("action") == "close"]
+            if closes:  # a close before the request (an auto-close at the done) is no early close (A3)
+                created = {h.get("id"): h.get("created", "") for h in sent.get(worker) or []}
+                opens = [o for o in opens if created.get(o["request"], "") < closes[-1].get("at", "")]
+            if not opens:
+                continue
+            mode = config_mod.strictest_early_close(self.cfg.team(o["reviewer"]).on_early_close for o in opens)
+            author = show.get("from") or rec.get("author") or "its author"
+            closer = closes[-1].get("team") if closes else author
+            ec = rec["early_close"] = {"done": done_at, "at": closes[-1].get("at") if closes else now_ts(),
+                                       "by": author, "mode": mode,
+                                       "requests": {o["reviewer"]: o["request"] for o in opens}}
+            named = ", ".join(f"{o['reviewer']} ({o['request']})" for o in opens)
+            label = {"hold": "held: awaiting review", "escalate": "escalated", "warn": "warn only"}[mode]
+            self.log.write("review_early_close", handover=hid, team=worker, author=author, closed_by=closer,
+                           mode=mode, reviews=opens)
+            self.out(f"{stamp()}  {hid} ({worker}) closed by {closer} before the verdict of {named}; {label}")
+            if mode == "hold":
+                ec["commented"] = []
+                for o in opens:
+                    try:
+                        self.hub.comment(o["request"], worker, prompts.early_close_request_comment(hid))
+                    except HoError as exc:
+                        self.problem(f"could not comment on {o['request']}: {exc}")
+                        continue
+                    ec["commented"].append(o["request"])
+                    wrote = True
+            elif mode == "escalate":
+                ec["settled"] = now_ts()  # the owner owns the outcome (D5)
+                self.escalate(hid, worker, "closed before the review", question=(
+                    f"{author} closed {hid} ({show.get('title') or rec.get('title') or ''}) before the independent "
+                    f"review of {worker}'s work: open review request(s) {named}. Decide how to go on (for example: "
+                    f"wait for the verdict, have the work redone with a new handover, or accept it as is)."))
+                wrote = True
+            else:
+                ec["settled"] = now_ts()
+                ec["notice"] = True  # named in the author's next session prompt (D5, D7)
+            self.state.save()
+        return wrote
+
+    def early_close_results(self, rec: dict, show: dict, worker: str, reviewers: list[str],
+                            sent: list[dict]) -> dict[str, dict] | None:
+        """The verdict of each reviewer for the early-closed `done`: from the task's comments, else from the record
+        (a closed task takes no comment, A2); a request closed without one counts as no verdict ({}). None while any
+        review is still open."""
+        ec, entries = rec["early_close"], review_entries(rec)
+        done_at = ec["done"]
+        on_task = {v["reviewer"]: v for v in sel.verdicts(show, worker) if v["at"] > done_at}
+        out: dict[str, dict] = {}
+        for reviewer in reviewers:
+            if reviewer in on_task:
+                out[reviewer] = on_task[reviewer]
+                continue
+            e = entries.get(reviewer) or {}
+            rid = (ec.get("requests") or {}).get(reviewer)
+            if e.get("verdict") and rid and e.get("request") == rid:
+                out[reviewer] = {"reviewer": reviewer, "round": e.get("round") or 1, "request": rid,
+                                 "verdict": e["verdict"], "reasons": e.get("reasons") or ""}
+                continue
+            h = next((x for x in sent if x.get("id") == rid), None) if rid else None
+            if rid is None or (h is not None and h.get("status") == "closed"):
+                out[reviewer] = {}  # no request for this done, or closed without a verdict: the hold lifts for it
+                continue
+            return None
+        return out
+
+    def settle_early_close(self, hid: str, rec: dict, show: dict, worker: str, reviewers: list[str]) -> bool:
+        """Settle a held early close once every review of the `done` is in (D4): all accepted -> the close stands;
+        any rejected -> one `Rework: <title>` handover from the author to the worker, or an escalation at
+        `review_rounds` or with an unconfigured author. Exactly once per `done`, also across a restart. Returns
+        whether the hub changed."""
+        ec = rec["early_close"]
+        sent = self.sent_now()
+        results = self.early_close_results(rec, show, worker, reviewers, sent.get(worker) or [])
+        if results is None:
+            return False
+        rejecting = [v for r in reviewers if (v := results.get(r)) and v.get("verdict") == "rejected"]
+        author, title = ec.get("by") or show.get("from"), show.get("title") or rec.get("title") or ""
+        wrote, outcome = False, "accepted"
+        if rejecting:
+            every = sel.verdicts(show, worker)
+            over = []
+            for v in rejecting:
+                n = sum(1 for x in every if x["reviewer"] == v["reviewer"] and x["verdict"] == "rejected")
+                n += 0 if any(x["request"] == v["request"] for x in every) else 1
+                if n >= self.cfg.team(v["reviewer"]).review_rounds:
+                    over.append((v["reviewer"], n))
+            reasons = "\n\n".join(f"Reviewer {v['reviewer']} (round {v['round']}):\n{v['reasons'] or '(no reasons)'}"
+                                   for v in rejecting)
+            earlier = [h for h in sent.get(author) or [] if sel.REWORK_TAG in (h.get("tags") or [])
+                       and hid in (h.get("refs") or []) and h.get("created", "") > ec["done"]]
+            if earlier:  # sent before a restart
+                outcome, ec["rework"] = "rework", earlier[-1]["id"]
+            elif over or author not in self.cfg.team_ids():
+                outcome = "escalated"
+                if over:
+                    reason = f"reviewer {over[0][0]} rejected {over[0][1]} times"
+                    question = f"Reviewer {over[0][0]} rejected the work {over[0][1]} times; last reasons:\n{reasons}"
+                else:
+                    reason = (f"review rejected after an early close; author {author} is not run by this "
+                              "dispatcher")
+                    question = f"{author} closed {hid} before its review; the review rejected it:\n{reasons}"
+                ec["settled"] = now_ts()
+                self.escalate(hid, worker, reason, question=question)
+                wrote = True
+            else:
+                body = prompts.rework_body(hid, title, [{"reviewer": v["reviewer"], "round": v["round"],
+                                                         "reasons": v["reasons"]} for v in rejecting])
+                try:
+                    new = self.hub.new(author, worker, prompts.rework_title(title), body, expects="done",
+                                       tags=[sel.REWORK_TAG], refs=[hid], auto_close=False)["id"]
+                except (HoError, KeyError) as exc:
+                    self.problem(f"could not send the rework handover for {hid} to {worker}: {exc}")
+                    return False
+                outcome, ec["rework"], wrote = "rework", new, True
+                self.log.write("review_rework_sent", handover=hid, team=worker, rework=new, author=author,
+                               reviewers=[v["reviewer"] for v in rejecting])
+                self.out(f"    {hid}: rejected by {', '.join(v['reviewer'] for v in rejecting)} after the early close; "
+                         f"rework handover {new} sent to {worker} in {author}'s name")
+        else:
+            self.out(f"{stamp()}  {hid}: review accepted after the early close; the close stands")
+        ec["settled"], ec["outcome"] = ec.get("settled") or now_ts(), outcome
+        rec["review_settled"] = ec["done"]
+        self.log.write("review_early_close_settled", handover=hid, team=worker, outcome=outcome,
+                       **({"rework": ec["rework"]} if ec.get("rework") else {}))
+        self.state.save()
+        return wrote
+
+    def open_review_entries(self) -> list[dict]:
+        """The open reviews in the records, no hub call (D6, D7): [{task, team, author, reviewer, request, state,
+        early}] for every reviewer of a reviewed task in `done` (or held after an early close) whose latest request
+        has no verdict yet."""
+        reviews = self.cfg.review_map()
+        if not reviews:
+            return []
+        shows = (self._fetched or self._seen or ({}, {}))[1]
+        out = []
+        for hid, rec in self.state.records.items():
+            worker, held = rec.get("team"), sel.early_close_held(rec)
+            if worker not in reviews or (rec.get("phase") != "done" and not held):
+                continue
+            author = rec.get("author") or (shows.get(hid) or {}).get("from")
+            entries = review_entries(rec)
+            for reviewer in reviews[worker]:
+                e = entries.get(reviewer) or {}
+                if e.get("request") and not e.get("verdict"):
+                    out.append({"task": hid, "team": worker, "author": author, "reviewer": reviewer,
+                                "request": e["request"], "state": "requested", "early": held})
+        return out
+
+    def review_rule(self, team: str, consume: bool = True) -> str:
+        """The open-review rule for a session prompt of `team` (D7): its tasks with an open review and, under `warn`,
+        the tasks closed before their review since its previous session (dropped from the notice when `consume`).
+        Empty without a reviewer or when the team has nothing to wait for."""
+        if not self.cfg.review_map():
+            return ""
+        entries = [e for e in self.open_review_entries() if e["author"] == team]
+        warned = []
+        for hid, rec in self.state.records.items():
+            ec = rec.get("early_close")
+            if isinstance(ec, dict) and ec.get("notice") and ec.get("by") == team:
+                warned.append({"task": hid, "team": rec.get("team")})
+                if consume:
+                    ec.pop("notice", None)
+        if not entries and not warned:
+            return ""
+        if warned and consume:
+            self.state.save()
+        return "\n\n" + prompts.open_review_rule(entries, warned)
+
+    def goal_open_reviews(self) -> list[dict]:
+        """The open reviews of goal-work tasks, read from the hub now (D6): [{task, team, reviewer, request, state,
+        early}]."""
+        reviews = self.cfg.review_map()
+        if not reviews or self.goal is None:
+            return []
+        out, sent = [], {}
+        for hid in sorted(self.goal_work_ids()):
+            rec = self.state.get(hid)
+            worker = (rec or {}).get("team")
+            if worker not in reviews or (rec.get("phase") != "done" and not sel.early_close_held(rec)):
+                continue
+            try:
+                show = self.hub.show(hid)
+                if worker not in sent:
+                    sent[worker] = self.hub.sent_by(worker)
+            except HoError as exc:
+                self.problem(f"open reviews of {hid} could not be read: {exc}")
+                continue
+            for o in sel.open_reviews({**show, "id": hid}, worker, reviews[worker], sent[worker],
+                                      self.state.records):
+                out.append({"task": hid, "team": worker, **o, "early": sel.is_closed(show)})
+        return out
 
     def reject(self, task: str, worker: str, rejecting: list[dict], task_show: dict) -> bool:
         """The rejected verdicts of one `done` (R5, generic-reviewer-team G3): the task goes back to the worker once in
@@ -777,6 +1018,7 @@ class Dispatcher:
         v = g.last_verdict or {}
         for x in list(v.get("done") or []) + list(v.get("left") or []):
             ids.update(sel.handover_ids(x))
+        ids.update(e["request"] for e in self.open_review_entries() if e["task"] in ids)  # early-close D6
         return ids - set(paused)
 
     def goal_item_holds(self, g: GoalRun | None = None) -> dict[str, tuple[str, str, str | None, str]]:
@@ -966,7 +1208,7 @@ class Dispatcher:
         for hid, rec in self.state.records.items():
             team = rec.get("team")
             if (rec.get("phase") != "done" or team not in self.cfg.team_ids() or self.state.blocked(hid)
-                    or self.profile(team).has("archive")):
+                    or self.profile(team).has("archive") or sel.early_close_held(rec)):
                 continue
             show = shows.get(hid)
             if show and sel.is_closed(show):
@@ -2024,7 +2266,7 @@ class Dispatcher:
             prompt = prompts.timeout_resume_message(cand, cand.timeout_resume, lock, goal, self.profile(cand.team))
         else:
             prompt = self.work_prompt(cand, rec, goal, consume=not dry)
-        return prompt + self.parallel_note()
+        return prompt + self.review_rule(cand.team, consume=not dry) + self.parallel_note()
 
     def work_prompt(self, cand: sel.Candidate, rec: dict, goal: str | None, *, consume: bool = True) -> str:
         """The phase prompt; a review prompt names the worker's denials that were not escalated, then drops them
@@ -2300,7 +2542,7 @@ class Dispatcher:
         self.state.save()
         blocked = self.goal_blocked_items()
         self.log.write("idle_ask", team=team, cause=cause, blocked=[b["handover"] for b in blocked])
-        prompt = prompts.idle_prompt(blocked, self.no_goal_for(team), self.wip())
+        prompt = prompts.idle_prompt(blocked, self.no_goal_for(team), self.wip()) + self.review_rule(team)
         r = self.session(team, prompt, "idle", None, json_schema=prompts.IDLE_SCHEMA)
         if r.outcome == "interrupted":  # asked again when due (sleep-aware D6)
             self.state.meta["last_idle_ask"] = previous
@@ -2862,9 +3104,11 @@ class Dispatcher:
             self.out("    a pause condition went wrong: goal check before other work")
         wrong = list(g.wrong_pending)
         checked, g.checked_at = g.checked_at, now_ts()
+        reviews = prompts.goal_reviews_block(self.goal_open_reviews())  # early-close D6
         r = self.session(team, prompts.goal_check_prompt(self.goal_for(team), notice, self.wip(),
                                                          workflow.finished_words(self.cfg.profiles_in_use()),
-                                                         self.goal_pauses_text(), opening=opening),
+                                                         self.goal_pauses_text(), opening=opening,
+                                                         reviews=reviews) + self.review_rule(team),
                          "goal", None,
                          json_schema=prompts.GOAL_SCHEMA)
         if r.outcome in ("usage_limit", "interrupted"):  # no verdict to judge: the check runs again
@@ -2888,6 +3132,11 @@ class Dispatcher:
             self.goal_skips()  # goal.json shows the new lists
             self.log.write("goal_verdict", team=team, session=r.session_id, **verdict)
             self.out(f"    goal: {verdict['status']} - {verdict['reason']}")
+            if verdict["status"] == "complete" and (opens := self.goal_open_reviews()):  # D6: not while reviewed
+                g.last_verdict = verdict = {**verdict, "status": "continue"}
+                self.log.write("goal_complete_refused", team=team, reviews=opens)
+                self.out("    goal: complete not accepted - open review: " + "; ".join(
+                    f"{o['task']} ({o['reviewer']}, {o['request']})" for o in opens))
             if verdict["status"] in ("complete", "blocked"):
                 return verdict["status"], verdict["reason"]
         after = self.hub_latest()
@@ -3968,6 +4217,9 @@ def review_gate_status(cfg: config_mod.Config) -> list[str]:
         return [f"Held ({sel.GATE_REASON}): {hid} ({rec.get('team')}) {sel.gate_text(g)}"
                 for hid, rec in (data.get("handovers") or {}).items()
                 if isinstance(g := rec.get("review_gate"), list) and g] + [
+            f"Held (closed early, awaiting review): {hid} ({rec.get('team')}) closed early, awaiting review ("
+            + "; ".join(f"{r}, {q}" for r, q in (rec["early_close"].get("requests") or {}).items()) + ")"
+            for hid, rec in (data.get("handovers") or {}).items() if sel.early_close_held(rec)] + [
             f"Rejected by {', '.join(names)}: {hid} ({rec.get('team')}) waits for {waits[0]} (not run by this "
             "dispatcher)" for hid, rec in (data.get("handovers") or {}).items()
             if (names := [v for v, r in review_entries(rec).items() if r.get("verdict") == "rejected"
@@ -4472,6 +4724,8 @@ def status(config_arg: str | None) -> int:
         for line in condition_wait_status(cfg):
             print(line)
         for line in sender_hold_status(cfg):
+            print(line)
+        for line in config_mod.review_lines(cfg):  # each reviewer's settings (early-close D8)
             print(line)
         for line in review_gate_status(cfg):
             print(line)

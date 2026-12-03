@@ -288,6 +288,54 @@ def review_return_body(rejections: list[dict]) -> str:
     return "\n".join(lines)
 
 
+# ---- a task closed before its review (early-close-waits-for-review D4, D7)
+
+def early_close_request_comment(task: str) -> str:
+    """The one comment on an open review request whose task its author closed before the verdict (D4)."""
+    return (f"The task's author closed {task} before your verdict; your verdict is still needed and decides what "
+            "happens next. Answer this request as usual.")
+
+
+def rework_title(title: str) -> str:
+    return f"Rework: {title}" if title else "Rework"
+
+
+def rework_body(task: str, title: str, rejections: list[dict]) -> str:
+    """The follow-up handover in the author's name for a task rejected after it was closed early (D4): the closed
+    task cannot be returned, so this new task carries every rejection."""
+    head = (f"Follow-up of {task}" + (f' "{title}"' if title else "") + ": the task was closed before its "
+            "independent review, and the review rejected it. A closed handover cannot be returned, so the dispatcher "
+            "sent this new task in the author's name. Fix what the reviewers name and report this handover done; it "
+            "is reviewed again.")
+    return head + "\n\n" + review_return_body(rejections)
+
+
+def open_review_rule(entries: list[dict], warned: list[dict] | None = None) -> str:
+    """The core rule for a team that authored a reviewed task (D7). `entries`: [{task, team, reviewer, request,
+    early}] of the team's tasks whose review is open now; `warned`: [{task, team}] closed before their review."""
+    lines = ["Independent review: do not close a task whose review request is open; the reviewer's verdict comes "
+             "first. To wait for it, end your session with `WAITING: <review request ID> closed`."]
+    if entries:
+        lines.append("Your tasks whose review is open now:")
+        lines += [f"- {e['task']} ({e['team']}): {e['reviewer']} {e['request']}"
+                  + (" (closed early, awaiting review)" if e.get("early") else "")
+                  + f" - `WAITING: {e['request']} closed`" for e in entries]
+    if warned:
+        lines.append("Closed before their review (the review was skipped or is still running):")
+        lines += [f"- {w['task']} ({w['team']})" for w in warned]
+    return "\n".join(lines)
+
+
+def goal_reviews_block(entries: list[dict]) -> str:
+    """The goal check's list of open reviews of goal tasks (D6); empty without one."""
+    if not entries:
+        return ""
+    return ("Open reviews of goal tasks:\n"
+            + "\n".join(f"- {e['task']} ({e['team']}): {e['reviewer']} {e['request']} {e['state']}"
+                        + (", closed early" if e.get("early") else "") for e in entries)
+            + "\nThe goal is not complete while any of them is open: a `complete` verdict is not accepted then.\n\n")
+
+
 def independent_review_block(verdicts: str) -> str:
     """The sender's review prompt: every verdict of the task's independent review, quoted (R6)."""
     return ("Independent review: a reviewer team checked this work read-only before your review. Its verdicts:\n\n"
@@ -859,14 +907,14 @@ OPENING_CHECK = ("This is the first goal check of this run: before any work star
 
 def goal_check_prompt(goal: str, notice: str = "", running: list[dict] | None = None,
                       finished: str = "closed handovers, archived OpenSpec changes", pauses: str = "",
-                      opening: bool = False) -> str:
+                      opening: bool = False, reviews: str = "") -> str:
     """`finished`: the finished work of the profiles in use (`workflow.finished_words`, workflow-profiles D8);
     `pauses`: the `paused_block` of the run (paused-work D7); `opening`: the run's first goal check, before any work
-    (goal-ordering-holds-and-lifts D1)."""
+    (goal-ordering-holds-and-lifts D1); `reviews`: the `goal_reviews_block` (early-close-waits-for-review D6)."""
     return _with_rule(
         _HUB + ("Goal check: the owner started a goal run.\n\n" + OPENING_CHECK if opening else
                 "Goal check: the owner started a goal run, and no team has work waiting now.\n\n")
-        + work_in_progress(running) + notice + pauses
+        + work_in_progress(running) + notice + pauses + reviews
         + "Compare the goal below with the hub (your handovers and their results), the backlog and what the "
         f"teams have finished so far ({finished}). " + GOAL_ONLY_THIS_RUN + " Then:\n"
         "- if goal work is left that a team can do without the owner, hand over the next piece through the hub "

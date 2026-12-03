@@ -52,6 +52,7 @@ class Team:
     review_focus_loaded: str | None = None  # the focus file's text read at load: the fallback of a failed re-read
     readonly_mode: str = "strict"  # a reviewer: "strict" or "checks" (reviewer-readonly-mode M1)
     readonly_allow: tuple[str, ...] = ()  # a reviewer in checks mode: command prefixes allowed in place (M1, M2)
+    on_early_close: str = "hold"  # a reviewer: hold | escalate | warn (early-close-waits-for-review D2)
 
 
 @dataclass
@@ -261,7 +262,8 @@ def load(path: str | Path, legacy_note: str | None = None) -> Config:
         if profile is not None and (not isinstance(profile, str) or not profile):
             raise ConfigError(f"team '{tid}': profile must be a workflow profile name, not {profile!r}")
         teams.append(Team(tid, repo, kind, profile or "", *_review_keys(t, tid, kind),
-                          *_focus_keys(t, tid, kind, base), *_readonly_keys(t, tid, kind)))
+                          *_focus_keys(t, tid, kind, base), *_readonly_keys(t, tid, kind),
+                          _early_close_key(t, tid, kind)))
 
     _check_reviews(teams)
 
@@ -449,6 +451,28 @@ def _readonly_keys(t: dict, tid: str, kind: str) -> tuple[str, tuple[str, ...]]:
     return mode, tuple(dict.fromkeys(e.strip() for e in allow))
 
 
+EARLY_CLOSE_MODES = ("hold", "escalate", "warn")  # strictest first (early-close-waits-for-review D3)
+
+
+def _early_close_key(t: dict, tid: str, kind: str) -> str:
+    """`on_early_close` of a reviewer entry: `hold` (default), `escalate` or `warn` (early-close D2)."""
+    allowed = ", ".join(f'"{m}"' for m in EARLY_CLOSE_MODES)
+    if "on_early_close" in t and kind != "reviewer":
+        raise ConfigError(f"team '{tid}': on_early_close is a setting of a reviewer team (kind = \"reviewer\"), "
+                          f"not of a {kind} team; allowed values: {allowed}")
+    mode = t.get("on_early_close", "hold")
+    if mode not in EARLY_CLOSE_MODES:
+        raise ConfigError(f"team '{tid}': on_early_close must be one of {allowed}, not {mode!r}")
+    return mode
+
+
+def strictest_early_close(modes) -> str:
+    """`escalate` > `hold` > `warn` (D3); `hold` when none is given."""
+    order = {"escalate": 0, "hold": 1, "warn": 2}
+    found = sorted(set(modes), key=lambda m: order.get(m, 1))
+    return found[0] if found else "hold"
+
+
 def readonly_label(team: Team) -> str:
     """`readonly: strict` or `readonly: checks, 2 allowed` (reviewer-readonly-mode M6)."""
     if team.readonly_mode == "checks":
@@ -536,7 +560,8 @@ def review_lines(cfg: Config) -> list[str]:
             t = cfg.team(rid)
             src = focus_source(cfg, t)
             rounds = f"up to {t.review_rounds} round{'' if t.review_rounds == 1 else 's'}"
-            parts.append(f"{rid} ({f'focus: {src}' if src else 'no focus'}, {rounds}, {readonly_label(t)})")
+            parts.append(f"{rid} ({f'focus: {src}' if src else 'no focus'}, {rounds}, {readonly_label(t)}, "
+                         f"on early close: {t.on_early_close})")
         lines.append(f"Review: {worker} -> {', '.join(parts)}")
     return lines
 

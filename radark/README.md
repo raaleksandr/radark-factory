@@ -32,6 +32,7 @@ given, whatever its name. Configuration keys are the same for both names.
 | `[[teams]]` `id`, `repo`, `kind`, `profile` | in priority order; `kind = "technical"` (the work phases of its profile: propose / apply / archive for `openspec`, apply only for `plain`) or `"product"` (act on handovers) or `"reviewer"` (an independent read-only review of every finished task of the technical teams it lists in `reviews`; see **Reviewer team**); `profile`: the team's workflow profile, default `[workflow] profile` (see **Workflow profiles**) |
 | `[[teams]]` `reviews`, `review_rounds` | a reviewer team only: `reviews = ["app"]`, the configured technical teams it reviews (a technical team may have several reviewers; empty or missing: it only handles handovers addressed to it, a note in `dry-run`); `review_rounds` 3 (integer ≥ 1: rejected verdicts of this reviewer per task before the owner is asked). Errors stop with exit 2: a reviewed team that is not configured or not `technical`, either key on another kind |
 | `[[teams]]` `review_focus`, `review_focus_file` | a reviewer team only, one of the two: what the reviewer checks, quoted in its verdict prompt. `review_focus`: inline text (non-empty); `review_focus_file`: a UTF-8 file relative to the configuration file, read again for each verdict prompt (a failed re-read uses the text read at start and prints a problem). Without either, the reviewer's workflow profile may supply a `review-focus` template; with no focus at all `check`, `dry-run` and the start summary warn. Errors stop with exit 2: either key on another kind, both set, `review_focus` not a non-empty string, the file missing, not UTF-8 or empty |
+| `[[teams]]` `on_early_close` | a reviewer team only: what happens when the task's author closes a reviewed task before this reviewer's verdict on the latest `done`: `"hold"` (default: the task is held as *awaiting review*, no archive until every open review is in; a rejection sends a `Rework: <title>` handover), `"escalate"` (the owner is asked) or `"warn"` (a console line and a note in the author's next prompt). Several reviewers: the strictest applies (`escalate`, then `hold`, then `warn`). Errors stop with exit 2: another value, the key on another kind. See **Reviewer team**, *Closed before the verdict* |
 | `[[teams]]` `readonly`, `readonly_allow` | a reviewer team only: how strict its read-only rule is. `readonly` `"strict"` (default: only read-only commands in a reviewed repository) or `"checks"`; with `"checks"`, `readonly_allow` is required: a non-empty list of command prefixes the reviewer may also run in a reviewed repository (`["python tools/ledger.py --check"]`, duplicates dropped). Errors stop with exit 2: either key on another kind, another mode, `readonly_allow` with `"strict"`, `"checks"` without a non-empty list, an entry that is empty or contains `;`, `&`, `|`, `<`, `>`, a backtick, `$(` or a newline. See **Reviewer team**, *Read-only mode per reviewer* |
 | `[workflow]` `profile`, `dir` | the pipeline-wide workflow profile, default `openspec` (built-in: `openspec`, `plain`); the profile directory for prompt overrides and user-defined profiles, default `workflows` next to the config file (may be absent; a `dir` given explicitly must exist). See **Workflow profiles** |
 | `[launch]` `permission_mode`, `extra_args` | default `auto`; `bypassPermissions` and `--bare` are refused |
@@ -830,6 +831,7 @@ reviews = ["app"]        # a second reviewer of the same team
 review_rounds = 2
 review_focus = "Look for secrets in the diff, unsafe input handling and new dependencies."
 # no readonly key: security is strict
+# no on_early_close key: hold (a task closed before the verdict is held until it)
 ```
 
 To let `qa` run its own read-only checks in place, add to its entry:
@@ -850,8 +852,9 @@ print `Warning: reviewer team 'qa' has no review focus (...)`. The review reques
 
 The start summary, `check` and `dry-run` show one line per reviewed team with every reviewer, the source of its focus
 (the file as configured, `inline`, `profile <name>` or `no focus`), its rounds limit and its read-only mode:
-`Review: app -> qa (focus: reviewers/qa-focus.md, up to 3 rounds, readonly: checks, 2 allowed), security (focus:
-inline, up to 2 rounds, readonly: strict)`. A
+`Review: app -> qa (focus: reviewers/qa-focus.md, up to 3 rounds, readonly: checks, 2 allowed, on early close:
+hold), security (focus: inline, up to 2 rounds, readonly: strict, on early close: hold)`; `status` shows the same
+lines. A
 pipeline without a reviewer works exactly as before. The cycle uses only existing `ho` commands:
 
 1. **Review request.** When `app` records `done` on a task, the dispatcher (no session) sends each of `app`'s reviewers
@@ -889,6 +892,32 @@ pipeline without a reviewer works exactly as before. The cycle uses only existin
    verdicts are only commented.
 6. **No pass-through.** A reviewer session that stalls, crashes or runs out of time follows the usual no-progress,
    stall and escalation rules on the review request; the gate stays shut until there is an `accepted` verdict.
+7. **Closed before the verdict.** The gate holds only the sender's `review` session; `ho close` stays the author's
+   right in any session. When `product` closes `app`'s task while a review request for `app`'s latest `done` is still
+   open (no verdict yet), that is an *early close*: one console line `HO-… (app) closed by product before the verdict
+   of qa (HO-…); held: awaiting review` and a `review_early_close` run-log event, once per `done` (also across a
+   restart). What follows is the strictest `on_early_close` of the reviewers with an open review:
+   - `hold` (default): the task is not accepted yet. It gets no archive session (and no finish without a session)
+     while the review is open; `status` shows `Held (closed early, awaiting review): HO-… (app) closed early, awaiting
+     review (qa, HO-…)`. The dispatcher comments once on the open request that the verdict is still needed, and `qa`'s
+     verdict session runs as usual. `ho` takes no comment on a closed handover, so the verdict stays in the request and
+     the run log. All verdicts accepted (or a request closed without one): `HO-…: review accepted after the early
+     close; the close stands`, and the archive runs. A rejection: a closed task cannot be returned, so the dispatcher
+     sends one new handover `Rework: <title>` from `product` to `app` (expects `done`, `--ref <task>`, tag
+     `review-rework`, every rejection quoted; run log `review_rework_sent`); it is a new task, reviewed as any other.
+     At `review_rounds` rejections, or when the author is not a configured team, the task is escalated instead. Run
+     log `review_early_close_settled` (`accepted`, `rework`, `escalated`).
+   - `escalate`: the owner gets one escalation naming the task, the author and each open request; the task is held as
+     any escalated item until the owner answers.
+   - `warn`: nothing is held; the task is named in `product`'s next session prompt as closed before its review.
+
+   A task closed before its review request was sent is not reviewed (as before), and a close after every verdict is
+   no early close. In a goal run, the goal check lists the open reviews of goal tasks, their review requests count as
+   goal work, and a `complete` verdict while one of them is open is not accepted: it counts as `continue` (console
+   `goal: complete not accepted - open review: …`, run log `goal_complete_refused`), whatever `on_early_close` says.
+   Every session prompt of a team with a reviewed task whose review is open (work, review, decision, idle ask, goal
+   check) carries one rule: do not close a task whose review request is open; to wait for it, end with `WAITING:
+   <request ID> closed`, with the list of those tasks.
 
 **Read-only enforcement.** A reviewer session runs in its own folder; the reviewed repositories are added with
 `--add-dir` and named to the hooks in `HARNESS_READONLY`. The guard hook (rule `readonly`, on `Write`, `Edit`,

@@ -122,3 +122,20 @@ cockpit reads the new events like other review events (no new view).
 
 No migration: `on_early_close` missing means `hold`; records without `early_close` behave as before. Existing
 pipelines with reviewers get the stricter default (the owner's stated goal).
+
+## Apply notes (decisions taken while implementing)
+
+- **A2 checked:** the installed `ho` refuses `ho comment` on a closed handover (exit 3, code `archived`: "closed and
+  archived; it accepts no further actions"). The fake `ho` now does the same. `record_verdict` therefore closes the
+  review request even when the task takes no comment (one problem line naming it), and keeps the verdict, its reasons
+  and its time in the record's `reviews` entry; the early-close settlement reads the verdict from the task's comments
+  when there is one, else from that entry. Before this change a verdict on a closed task was retried every iteration.
+- **D1 order:** `early_closes` runs first in the review step, before `process_verdicts`: a request the reviewer
+  answered but whose verdict the dispatcher has not yet recorded on the task counts as open, because the author could
+  not see the verdict when it closed the task.
+- **A3 by time:** only reviews whose request was created before the task's latest close event count, so a task
+  auto-closed at the `done` (and reviewed as before, R2) is no early close.
+- **A7 (D7):** the open-review rule is added only when the team has something to wait for (an open review of a task
+  it authored, or a `warn` notice); prompts of a team with nothing open stay unchanged. The author is taken from the
+  task (`ho show`'s `from`, kept as `author` in the record when the review request is sent).
+- **D8:** `status` prints the `Review:` lines (with `on early close: <mode>`) next to the held items.

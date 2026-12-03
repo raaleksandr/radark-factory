@@ -16,6 +16,7 @@ DECISION_REASON = "sender asked for a decision"
 # reviewer-team-kind R2, R3: the review request's tag, the reviewer's verdict line (first non-empty line of its
 # answer, after Markdown marks, any case) and the verdict comment the dispatcher posts on the task
 REVIEW_TAG = "review"
+REWORK_TAG = "review-rework"  # the follow-up of a task rejected after an early close (early-close D4)
 VERDICT_LINE = re.compile(r"^[\s*_>-]*verdict[*_]*\s*:[\s*_]*(accepted|rejected)\b", re.IGNORECASE)
 VERDICT_COMMENT = re.compile(r"^Reviewer (\S+) verdict \(round (\d+), ([^)\s]+)\): (accepted|rejected)\b")
 GATE_REASON = "waits for the reviewer's verdict"
@@ -393,6 +394,32 @@ def review_state(show: dict, worker: str, reviewer: str, sent: list[dict], recor
     return {**entry, "state": state, "request": h["id"]}
 
 
+def open_reviews(show: dict, worker: str, reviewers: list[str], sent: list[dict],
+                 records: dict[str, dict]) -> list[dict]:
+    """The reviews of the worker's latest `done` on the task that have no verdict yet (early-close-waits-for-review
+    D1): [{reviewer, request, state}] for each reviewer with a review request created after that `done` that is not
+    closed, not declined and has no verdict on the task newer than the `done`; an answered request whose verdict the
+    dispatcher has not processed yet counts as open (its verdict is not on the task). A reviewer without a request
+    (`missing`) is not open: a task closed before its request was sent stays unreviewed (design A3)."""
+    out = []
+    for reviewer in reviewers:
+        entry = review_state(show, worker, reviewer, sent, records)
+        if not entry or entry["state"] in ("missing", "rejected"):
+            continue
+        h = next((x for x in sent or [] if x.get("id") == entry["request"]), {})
+        part = (h.get("recipients") or {}).get(reviewer, "pending")
+        if h.get("status") == "closed" or part == "declined":
+            continue
+        out.append({"reviewer": reviewer, "request": entry["request"], "state": entry["state"]})
+    return out
+
+
+def early_close_held(rec: dict | None) -> bool:
+    """A record whose task was closed before its review and is held as awaiting review (early-close D4)."""
+    ec = (rec or {}).get("early_close")
+    return bool(isinstance(ec, dict) and ec.get("mode") == "hold" and not ec.get("settled"))
+
+
 def review_gates(teams: list[tuple[str, str]], reviews: dict[str, list[str]], inboxes: dict[str, dict],
                  shows: dict[str, dict], sent: dict[str, list[dict]], records: dict[str, dict]) -> dict[str, list[dict]]:
     """Tasks in a sender's `to_review` whose review is not open yet (R6): task -> [entries of `review_state`], one
@@ -519,6 +546,8 @@ def _candidates(teams, inboxes, shows, records, held, phases, reviews, gates) ->
     for hid, rec in records.items():
         tid = rec.get("team")
         if rec.get("phase") != "done" or kinds.get(tid) != "technical" or _blocked(rec):
+            continue
+        if early_close_held(rec):  # closed before its review: not accepted yet (early-close D4)
             continue
         if "archive" not in (phases or {}).get(tid, FULL_PHASES):  # finished by the dispatcher without a session
             continue
