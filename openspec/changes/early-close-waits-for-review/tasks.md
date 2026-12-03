@@ -58,7 +58,7 @@ syncing its specs are not part of this work (a separate phase after the author c
 - [x] 6.1 Run the full suite `python -m pytest radark/tests`; all pass; failing or flaky tests reported per
   `$HO_HUB/AGENTS.md`, never hidden with retries or skips. Existing review tests stay green (pipelines without a
   reviewer unchanged).
-- [ ] 6.2 Commit locally (no push, tag, release or reinstall), then `ho done HO-20261203-s6jc -m "..."` listing the
+- [x] 6.2 Commit locally (no push, tag, release or reinstall), then `ho done HO-20261203-s6jc -m "..."` listing the
   commits, the change name, the test count and the decisions on the handover's open points (D2 name `hold` instead of
   `reopen`, D4 follow-up instead of a second sender session, D3 strictest of several reviewers, D6 guard in every
   mode, A3 close before the request, A4 no `ho` change requested); `ho sync` first and last.
