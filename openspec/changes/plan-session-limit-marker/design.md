@@ -44,8 +44,8 @@ allows.
 
 ### D4 — Spec scenarios brought in line
 
-*Limits and assumptions in a prediction*: the scenario "five steps of a goal run with `--max-sessions 3`" is replaced
-by the D1 scenarios. *End of a prediction*: the scenario "goal check after three steps" describes a plan shape that
+*Limits and assumptions in a prediction*: the scenario "five steps of a goal run with `--max-sessions 3`" keeps its name
+("Session limit inside the plan") with the D1 content, and D1 / D3 scenarios are added. *End of a prediction*: the scenario "goal check after three steps" describes a plan shape that
 RB-054 removed (a goal plan stops at its opening check); it is replaced by one stating that, so the spec matches the
 behaviour. Spec text only; no behaviour change beyond D1.
 
