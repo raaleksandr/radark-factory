@@ -45,6 +45,7 @@ BUDGET_OPTIONS = {"five_hour": "--budget-5h", "seven_day": "--budget-7d"}  # run
 GOAL_EXIT = {"complete": 0, "stopped": 0, "blocked": 4, "stalled": 5, "limit": 6}  # goal-run design G7
 IDLE_REGULAR_LIMIT = 3  # did_regular verdicts in a row before the idle ask waits as after none (goal-ends-with-run D0)
 GOAL_STALL_LIMIT = 2  # consecutive goal checks without new hub activity end the run (design G4)
+GOAL_IDLE_CHECKS_LIMIT = 3  # goal checks in a row with no other session end the run (goal-run-no-default-cap D5)
 USAGE_MARGIN_S = 60  # after a window's reported reset: covers clock skew against the server (design D3)
 USAGE_REMINDER_S = 3600  # one console reminder per hour during a long usage wait (design D6)
 WRAP_UP_FILE = "WRAP_UP"  # the owner's wrap-up on demand, next to PAUSE / STOP (owner-wrap-up-on-demand D1)
@@ -1349,6 +1350,8 @@ class Dispatcher:
         what = f"{team} {handover}" if handover else f"{team} {STEP_KIND.get(phase, phase)}"
         if self.goal:
             self.goal.sessions += 1
+            if phase != "goal":  # any other session breaks a row of goal checks (goal-run-no-default-cap D5)
+                self.goal.checks_in_row = 0
 
         def on_start(session_id: str, run_id: str, pid: int) -> None:  # recovered by the next start (design D6)
             with self.lock:
@@ -2475,6 +2478,7 @@ class Dispatcher:
             self.out(line)
         if self.goal:  # every session counts in a goal run; saved by the main thread after the work session
             self.goal.sessions += 1
+            self.goal.checks_in_row = 0
         with self.lock.released():
             c = runner.run(check_team, prompts.limit_check_prompt(digest, self.goal.text if self.goal else None),
                            phase="limit_check", handover=r.handover, tools=CONSULT_TOOLS,
@@ -3036,7 +3040,7 @@ class Dispatcher:
                        max_sessions=goal.max_sessions, max_hours=goal.max_hours, budget=self.budget,
                        until=local_iso(self.until), until_strict=self.until_strict,
                        keep_awake=self.keep_awake.text)
-        self.out(f"Goal run: {goal.path} (at most {goal.max_sessions} sessions, {goal.max_hours:g} h)")
+        self.out(f"Goal run: {goal.path} ({goal_limits_text(goal.max_sessions, goal.max_hours)})")
         if carried:
             self.log.write("goal_guidance_carried", path=str(goal.path), recovered=carried,
                            added_chars=len(goal.text) - len(goal.given_text))
@@ -3189,9 +3193,9 @@ class Dispatcher:
         """A reached safety limit, checked between sessions; usage waits count toward the duration, sleeps of the
         computer do not (design G7, sleep-aware D7)."""
         g = self.goal
-        if g.sessions >= g.max_sessions:
+        if g.max_sessions is not None and g.sessions >= g.max_sessions:
             return f"the maximum of {g.max_sessions} sessions is reached"
-        if g.awake_s() >= g.max_hours * 3600:
+        if g.max_hours is not None and g.awake_s() >= g.max_hours * 3600:
             return f"the maximum duration of {g.max_hours:g} h is reached"
         return None
 
@@ -3267,7 +3271,9 @@ class Dispatcher:
                 return verdict["status"], verdict["reason"]
         after = self.hub_latest()
         moved = verdict is not None and after > before
-        if self.wip():  # it ran next to work: not asked again for this hub state; waiting is no stall (D3)
+        if not self.wip():  # a check next to running work is not counted (goal-run-no-default-cap D5)
+            g.checks_in_row += 1
+        else:  # it ran next to work: not asked again for this hub state; waiting is no stall (D3)
             self._goal_wait_hub = after
             if verdict is not None and not moved:
                 self.goal_save()
@@ -3277,6 +3283,8 @@ class Dispatcher:
         self.goal_save()
         if g.empty_continues >= GOAL_STALL_LIMIT:
             return "stalled", f"{g.empty_continues} goal checks in a row brought no new handover or hub activity"
+        if g.checks_in_row >= GOAL_IDLE_CHECKS_LIMIT:
+            return "stalled", f"{g.checks_in_row} goal checks in a row ran with no other session between them"
         return None
 
     def end_goal(self, status: str, reason: str) -> int:
@@ -4612,14 +4620,27 @@ def parse_goal_verdict(r: SessionResult) -> dict | None:
     return {"status": data["status"], "reason": data["reason"], **lists, **optional}
 
 
+def limit_text(limit: float | None, unit: str = "") -> str:
+    """A goal-run limit in the report: `limit 3`, `limit 2 h`, or `no limit` (goal-run-no-default-cap D3)."""
+    return "no limit" if limit is None else f"limit {limit:g}{unit}"
+
+
+def goal_limits_text(max_sessions: int | None, max_hours: float | None) -> str:
+    """The limits of a goal run for the start line and `dry-run` (goal-run-no-default-cap D3)."""
+    sessions = "no session limit" if max_sessions is None else f"at most {max_sessions} sessions"
+    hours = "no duration limit" if max_hours is None else (
+        f"{'' if max_sessions is not None else 'at most '}{max_hours:g} h")
+    return f"{sessions}, {hours}"
+
+
 def goal_report(g: GoalRun, team: str | None) -> str:
     """The end-of-run report (design G7): printed and saved as goal-report-<time>.md."""
     res = g.result
     lines = [f"# Goal run: {res['status']}", "",
              f"- Goal file: {g.path}",
              f"- Reason: {res['reason']}",
-             f"- Sessions: {res['sessions']} (limit {g.max_sessions}); duration {duration_text(res['duration_s'])} "
-             f"(limit {g.max_hours:g} h)" + (f", slept {duration_text(res['slept_s'])}" if res.get("slept_s") else ""),
+             f"- Sessions: {res['sessions']} ({limit_text(g.max_sessions)}); duration {duration_text(res['duration_s'])} "
+             f"({limit_text(g.max_hours, ' h')})" + (f", slept {duration_text(res['slept_s'])}" if res.get("slept_s") else ""),
              f"- Started: {g.started_ts}"]
     if g.steps:
         lines += ["", "## Sessions in this run", ""] + [f"- {x}" for x in g.steps]
@@ -4981,7 +5002,7 @@ def dry_run(d: Dispatcher) -> int:
     for line in review_lines(d):
         print(line)
     if d.goal:
-        print(f"Goal run: {d.goal.path} (at most {d.goal.max_sessions} sessions, {d.goal.max_hours:g} h); "
+        print(f"Goal run: {d.goal.path} ({goal_limits_text(d.goal.max_sessions, d.goal.max_hours)}); "
               f"the goal text is added to every prompt of {d.product_team()}.")
         for line in paused_lines(d):
             print(line)
@@ -5113,7 +5134,8 @@ def plan_run(d: Dispatcher, steps: int, goal: GoalRun | None, max_sessions: int 
                  f"{link['handover']}; the next steps depend on that session")
     if first:
         print(plan_line(1, *first[:4]))
-        if goal and (max_sessions or d.cfg.goal_max_sessions) == 1:  # plan-session-limit-marker D1
+        limit = d.cfg.goal_max_sessions if max_sessions is None else (max_sessions or None)  # no-default-cap D6
+        if goal and limit == 1:  # plan-session-limit-marker D1
             print("  --max-sessions 1 ends the run here")
         if goal:  # the goal run's paused work and pauses, read only (paused-work D6, goal-ordering D7)
             Dispatcher.carry_verdict(goal, d.previous_goal(goal))
@@ -5203,8 +5225,10 @@ def main(argv=None) -> int:
     r.add_argument("--once", action="store_true", help="run one session, then exit")
     r.add_argument("--dry-run", action="store_true", help="print the plan; start nothing")
     r.add_argument("--goal", metavar="FILE", help="goal run: work the scope in FILE to an end, then report")
-    r.add_argument("--max-sessions", type=int, help="goal run: session limit (default [goal] max_sessions)")
-    r.add_argument("--max-hours", type=float, help="goal run: duration limit (default [goal] max_hours)")
+    r.add_argument("--max-sessions", type=int, help="goal run: session limit (default [goal] max_sessions; none when "
+                                                    "not set; 0: no limit)")
+    r.add_argument("--max-hours", type=float, help="goal run: duration limit in awake hours (default [goal] max_hours; "
+                                                   "none when not set; 0: no limit)")
     r.add_argument("--no-wait", action="store_true", help="goal run: exit without 'Press any key to exit'")
     sub.add_parser("once", help="same as run --once")
     dr = sub.add_parser("dry-run", help="same as run --dry-run")
@@ -5227,7 +5251,7 @@ def main(argv=None) -> int:
     pl.add_argument("--steps", type=int, default=5, metavar="N", help="number of steps to predict (default 5)")
     pl.add_argument("--goal", metavar="FILE", help="predict a goal run on FILE (goal check instead of idle)")
     pl.add_argument("--max-sessions", type=int, metavar="N", help="goal run: mark where this session limit ends the run "
-                                                      "(default [goal] max_sessions)")
+                                                      "(default [goal] max_sessions; none when not set; 0: no limit)")
     sub.add_parser("status", help="machine directory, limits, other running pipelines, slots, shared usage, "
                                   "repository conflicts; read-only")
     sub.add_parser("test-slot", help="test-slot [--] <command...>: run a full test suite holding a machine test-run "
@@ -5494,9 +5518,9 @@ def new_goal(d: Dispatcher, args) -> tuple[GoalRun | None, str | None]:
         return None, "A goal run needs a product team ([triage] team or a [[teams]] entry with kind = \"product\")."
     sessions = d.cfg.goal_max_sessions if args.max_sessions is None else args.max_sessions
     hours = d.cfg.goal_max_hours if getattr(args, "max_hours", None) is None else args.max_hours
-    if sessions <= 0 or hours <= 0:
-        return None, "--max-sessions and --max-hours must be positive."
-    return GoalRun(path, text, sessions, hours), None
+    if (sessions is not None and sessions < 0) or (hours is not None and hours < 0):
+        return None, "--max-sessions and --max-hours must be 0 (no limit) or more."
+    return GoalRun(path, text, sessions or None, hours or None), None  # 0: no limit (goal-run-no-default-cap D1)
 
 
 if __name__ == "__main__":

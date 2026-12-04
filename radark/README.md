@@ -40,7 +40,7 @@ given, whatever its name. Configuration keys are the same for both names.
 | `[answers]` `default`, `escalation_keywords` | the "choose the best variant" text; words that send a question to the owner (matched at a word start, case-insensitive, `ё` = `е`; the defaults include Russian stems such as `удал`, `пуш`, `депло`, `оплат`) |
 | `[triage]` `team`, `teams`, `max_per_handover` | product team that answers questions; `teams` limits whose questions are triaged (default: **every** team, the product team included); escalate after N triages per handover |
 | `[loop]` | `poll_seconds` 120, `session_idle_minutes` 20 (no stream event for that long ends the session), `session_max_minutes` 180 (maximum duration; the old `session_timeout_minutes` is accepted as this; both count awake time only; for a work session a checkpoint, see **Limit check**), `limit_check_minutes` 60 (positive: extension when the limit check finds the session progressing), `limit_checks` 3 (integer ≥ 0: limit checks per session, so a healthy work session runs up to 180 + 3 × 60 = 360 min; 0 turns them off), `wrap_up_minutes` 15 (≥ 0: grace period of the wrap-up at a work session's last time limit, see **Wrap-up**; 0 turns the wrap-up off and such a session is cut at its deadline), `until_strict` false (a boolean: the default of `--until-strict`, so a run given `--until` ends on time; no effect without `--until`; `--no-until-strict` turns it off for one run; see **Pause / stop**), `wake_grace_minutes` 3 (positive: after the computer wakes, a session with no stream line for that long is ended as `interrupted` and resumed), `no_progress_limit` 2, `usage_pause_percent` 90 (integer 1–100: no new step while a usage window not yet reset is used at least this much; 100 turns the prediction off; `run --budget-5h` / `--budget-7d` replace it per window for one run), `usage_backoff_minutes` 30 (doubling up to `usage_backoff_max_minutes` 300; only when a usage-limit hit has no known reset time), `idle_ask` false, `idle_reask_minutes` 60 (integer ≥ 0: awake minutes since the last session after which an idle ask that returned `handed_over` or `none` is repeated without hub activity; sleeps do not count; 0 asks again only on hub activity; see **Idle ask**), `keep_awake` `"on"` (`"off"`, `"on"` or a daily range `"HH:MM-HH:MM"`: when a run keeps the computer from sleeping on its own; `"off"` lets the computer sleep; not a moment, which applies to one run only; `--keep-awake` replaces it for one run, see **Keep awake**), `parallel_sessions` 1 (integer ≥ 1: sessions at once, at most one per repository and handover; above 1 needs an `ho` with the hub lock; see **Parallel sessions**) |
-| `[goal]` `max_sessions`, `max_hours` | limits of a goal run: 40 sessions (every session counts: work, triage consultation, goal check), 12 hours (usage-limit waits count, sleeps of the computer do not); both positive; `--max-sessions` / `--max-hours` override them |
+| `[goal]` `max_sessions`, `max_hours` | optional limits of a goal run, **not set by default** (no session limit, no duration limit): a number of sessions (every session counts: work, triage consultation, goal check) and hours of awake time (usage-limit waits count, sleeps of the computer do not); `0` = no limit, a negative value is refused (at start and by `check`); `--max-sessions` / `--max-hours` replace them for one run (`--max-sessions 0` lifts a configured limit) |
 
 A broken config (missing value, missing repository path, `ho` / `claude` not found) exits with code 2 and names the problem.
 An unexpected error inside a command is never silent: the command prints
@@ -354,9 +354,10 @@ once every recipient is finished, or a note that the handover waits for an autho
 review → closed, archive → archived. Each assumed outcome is the newest hub activity. Like `dry-run` it takes no
 lock and writes nothing: no hub, state, `goal.json`, `runs.jsonl` or `console.log`. Pass the same `--goal` and
 `--max-sessions` you will `run` with: with `--goal` an empty hub ends in a goal check, without it in the idle state;
-`--max-sessions` (goal runs only; default `[goal] max_sessions`; refused with exit code 2 without `--goal`) marks the
+`--max-sessions` (goal runs only; default `[goal] max_sessions`, none when not set; `0` lifts a configured limit;
+refused with exit code 2 without `--goal`) marks the
 step after which the run would end, when that step is among the predicted ones: a goal plan predicts only its opening
-goal check, which counts as a session, so the line appears for a limit of 1 only. It stops
+goal check, which counts as a session, so the line appears for a limit of 1 only (never without a limit). It stops
 early, and says why, at a goal check, at the idle state, or when the first step is a resume with the owner's answer or
 a goal check for guidance the product team has not received. Every output ends with what it cannot know: returns,
 escalations and triage, permission denials, failing checks, new handovers a session sends, a goal check's verdict.
@@ -542,7 +543,7 @@ any session.
 - **Opening goal check:** every goal run starts with a goal check of the product team, before owner answers, work
   items, reviews and archives, even when work is waiting (`goal_check` with `cause: "opening"`), so the product team
   returns `paused` / `goal_work` for the order the goal states before any work starts. It also carries guidance not
-  yet received (one session), counts toward `max_sessions` and not toward `stalled`; without a valid verdict the run
+  yet received (one session), counts toward `max_sessions` (when set) and not toward `stalled`; without a valid verdict the run
   goes on with the goal file's pauses; cut by the usage limit or interrupted, it runs again first.
 - Work items run exactly as in a normal run. When no candidate is left, the product team (the `[triage]` team, else
   the first `product` team) gets a **goal check** instead of the idle ask: compare the goal with the hub, the backlog
@@ -609,14 +610,23 @@ any session.
   (a note between runs, or one added late in a run that hit its limit) carries over: the next run on the same goal
   file starts with that goal check, before any other work (`goal_guidance_carried`). A run on another goal file, or
   the first run on a file, takes the whole text as already seen.
+- **No cap by default:** a goal run has no session limit and no duration limit unless you set one
+  (`--max-sessions N`, `--max-hours H`, or `[goal] max_sessions` / `max_hours`; `0` = no limit, so
+  `--max-sessions 0` lifts a configured limit for one run; a negative value is refused with exit code 2). It runs as
+  long as it is useful and ends on `complete` / `blocked` / `stalled`, `--until`, `STOP`, a wrap-up, or the usage
+  guard and budget. The start line says `Goal run: goal.md (no session limit, no duration limit)`, or
+  `(at most 3 sessions, 2 h)`, `(at most 3 sessions, no duration limit)`, `(no session limit, at most 2 h)`.
 - **End:** `complete` (exit 0), `blocked` (4), `stalled` (5: two goal checks in a row with `continue` and no new hub
-  activity), `limit` (6: `max_sessions` or `max_hours` of awake time, checked between work items; a running session and a triage
+  activity, or **three goal checks in a row with no other session between them**, whatever their verdicts and hub
+  activity — the opening check counts, any other session starts the count again, a check that ran next to running
+  work is not counted; reason `3 goal checks in a row ran with no other session between them`), `limit` (6:
+  `max_sessions` or `max_hours` of awake time when set, checked between work items; a running session and a triage
   chain already under way finish), `stopped` (0: `STOP` file or Ctrl+C). A goal check hit by the usage limit has no
   verdict and runs again after the wait; an interrupted goal check runs again. The report (status, reason, the run's sessions
   one line each, done, left, escalated / stalled items with their session for `claude --resume`, permission denials not escalated
 (item, team, phase, tool and command), handovers the
   product team sent during the run, sessions, duration in awake time and the time slept, e.g. `duration 1 h 52 min
-  (limit 12 h), slept 9 h 57 min`) is printed and saved as `<run_dir>/goal-report-<YYYYMMDD-HHMMSS>.md`. A run without a goal check of its
+  (limit 12 h), slept 9 h 57 min`, or `Sessions: 7 (no limit); duration 1 h 05 min (no limit)` without limits) is printed and saved as `<run_dir>/goal-report-<YYYYMMDD-HHMMSS>.md`. A run without a goal check of its
   own (for example `--max-sessions 1`) takes done and left from the last goal check of an earlier run on the same
   goal file (`goal.json`) and says so with that check's time. A usage budget (`--budget-5h` / `--budget-7d`, see
   the usage guard in [How it decides](#how-it-decides)) also ends the run with `limit` (6), with a reason such as
@@ -1394,7 +1404,7 @@ checks_used), `limit_check` (team, check_team, handover, session, check_session,
 (window, resets_at — or backoff_minutes for the fallback), `usage_threshold` (team, handover, window, utilization,
 resets_at), `usage_wait` (window, utilization, resets_at, until, minutes, cause `threshold | limit_hit`; once per
 wait), `usage_resume` (window, cause), `keep_awake_setting` (mode `on | until | range`, text, until, start, end), `keep_awake` (on, at), `idle_ask` (team, cause `hub | retry | regular | time`, blocked), `idle_verdict`, `idle_verdict_invalid`, `idle_regular_limit` (team, streak), `idle_escalation_skipped` (team, items, open, waiting), `owner_duplicate_folded` (team, handover, into, keys, session, step), `owner_duplicate_kept` (the same, commented, error), `ended_goal_notice` (team, key, session, outcome, counted), `goal_start` (path, goal, hash,
-max_sessions, max_hours), `goal_guidance_carried` (path, recovered `stored | hash | unknown`, added_chars),
+max_sessions, max_hours — `null` when not set), `goal_guidance_carried` (path, recovered `stored | hash | unknown`, added_chars),
 `goal_check` (team, guidance_changed, cause `goal_work_done` when goal work is done), `goal_verdict` (status,
 reason, done, left, and `paused` / `goal_work` when given), `goal_paused_skip` (team, handover, phase, reason, source),
 `goal_verdict_invalid`, `goal_updated` (path, hash, diff_chars), `goal_unreadable` (path), `goal_result` (status

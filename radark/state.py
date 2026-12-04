@@ -104,13 +104,14 @@ class GoalRun:
     """The current goal run (goal-run design G2); mirrored to goal.json for observability only."""
     path: Path
     text: str
-    max_sessions: int
-    max_hours: float
+    max_sessions: int | None  # None: no session limit (goal-run-no-default-cap D1)
+    max_hours: float | None  # None: no duration limit
     started: float = field(default_factory=time.time)
     started_ts: str = field(default_factory=now_ts)
     sessions: int = 0  # every session the dispatcher starts: work, triage consultation, goal check
     slept_s: float = 0.0  # sleeps of the computer during the run: not counted in its duration (sleep-aware D7)
     empty_continues: int = 0  # consecutive goal checks without a verdict or new hub activity (design G4)
+    checks_in_row: int = 0  # goal checks with no other session between them (goal-run-no-default-cap D5)
     last_verdict: dict | None = None
     verdict_at: str | None = None  # UTC time of last_verdict
     verdict_carried: bool = False  # last_verdict comes from an earlier run on the same goal file
@@ -152,7 +153,8 @@ class GoalRun:
         return {"path": str(self.path), "hash": self.hash, "started": self.started_ts, "status": self.status,
                 "sessions": self.sessions, "max_sessions": self.max_sessions, "max_hours": self.max_hours,
                 "slept_s": round(self.slept_s),
-                "empty_continues": self.empty_continues, "guidance_pending": self.pending, "given_text": self.given_text,
+                "empty_continues": self.empty_continues, "checks_in_row": self.checks_in_row,
+                "guidance_pending": self.pending, "given_text": self.given_text,
                 "last_verdict": self.last_verdict, "last_verdict_at": self.verdict_at, "result": self.result,
                 "paused": self.paused, "goal_work": self.goal_work, "product_paused": self.product_paused,
                 "product_goal_work": self.product_goal_work, "pauses": self.pauses,

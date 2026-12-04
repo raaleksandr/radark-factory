@@ -138,13 +138,41 @@ def test_usage_pause_percent(tmp_path, env, capsys):
 
 def test_goal_limits_default_and_override(tmp_path):
     cfg = config_mod.load(write_config(tmp_path))
-    assert (cfg.goal_max_sessions, cfg.goal_max_hours) == (40, 12)
+    assert (cfg.goal_max_sessions, cfg.goal_max_hours) == (None, None)  # no limit by default (no-default-cap D1)
     p = write_config(tmp_path, extra="[goal]\nmax_sessions = 5\nmax_hours = 1.5\n")
     cfg = config_mod.load(p)
     assert (cfg.goal_max_sessions, cfg.goal_max_hours) == (5, 1.5)
-    p = write_config(tmp_path, extra="[goal]\nmax_sessions = 0\n")
-    with pytest.raises(config_mod.ConfigError, match="goal.max_sessions"):
+    cfg = config_mod.load(write_config(tmp_path, extra="[goal]\nmax_sessions = 3\nmax_hours = 2\n"))
+    assert (cfg.goal_max_sessions, cfg.goal_max_hours) == (3, 2.0) and isinstance(cfg.goal_max_hours, float)
+
+
+def test_goal_limits_zero_means_no_limit(tmp_path):
+    cfg = config_mod.load(write_config(tmp_path, extra="[goal]\nmax_sessions = 0\nmax_hours = 0\n"))
+    assert (cfg.goal_max_sessions, cfg.goal_max_hours) == (None, None)
+    cfg = config_mod.load(write_config(tmp_path, extra="[goal]\nmax_hours = 0.0\n"))
+    assert cfg.goal_max_hours is None
+
+
+@pytest.mark.parametrize("line, key", [("max_sessions = -5", "goal.max_sessions"), ("max_hours = -1", "goal.max_hours"),
+                                       ("max_sessions = true", "goal.max_sessions"),
+                                       ("max_sessions = 2.5", "goal.max_sessions"),
+                                       ('max_hours = "2"', "goal.max_hours")])
+def test_goal_limits_invalid_refused(tmp_path, line, key):
+    p = write_config(tmp_path, extra=f"[goal]\n{line}\n")
+    with pytest.raises(config_mod.ConfigError, match=rf"{key} must be 0 \(no limit\) or more"):
         config_mod.load(p)
+
+
+def test_goal_limit_negative_reported_by_check_and_run(env, capsys):
+    from radark.__main__ import main
+    env.config_path.write_text(env.config_path.read_text() + "\n[goal]\nmax_sessions = -5\n")
+    assert main(["--config", str(env.config_path), "check"]) != 0
+    assert "goal.max_sessions must be 0 (no limit) or more" in capsys.readouterr().err
+    goal = env.root / "goal.md"
+    goal.write_text("Do B-1.", encoding="utf-8")
+    assert main(["--config", str(env.config_path), "run", "--goal", str(goal), "--no-wait"]) != 0
+    assert "goal.max_sessions" in capsys.readouterr().err
+    assert env.claude_calls() == []
 
 
 def test_wake_grace_default_and_zero_refused(tmp_path):

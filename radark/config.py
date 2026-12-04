@@ -97,8 +97,8 @@ class Config:
     owner_team: str = "owner"
     backlog_prefixes: tuple[str, ...] | None = None  # top-level `backlog_prefixes`, upper-cased; None: the default
     # backlog-ID rule of `owner_items` (backlog-id-prefixes D1)
-    goal_max_sessions: int = 40  # safety limits of a goal run (goal-run design G1)
-    goal_max_hours: float = 12
+    goal_max_sessions: int | None = None  # optional limits of a goal run; None: no limit (goal-run-no-default-cap D1)
+    goal_max_hours: float | None = None
     parallel_sessions: int = 1  # sessions at once, one per repository and handover (parallel-sessions D1)
     workflow_default: str = workflow.DEFAULT_PROFILE  # `[workflow] profile` (workflow-profiles D1)
     workflow_dir: Path | None = None  # `[workflow] dir`, resolved; None when the default directory is absent
@@ -189,6 +189,16 @@ def _req(data: dict, key: str, where: str = ""):
     if key not in data or data[key] in ("", None):
         raise ConfigError(f"missing required value '{where}{key}'")
     return data[key]
+
+
+def _goal_limit(goal: dict, key: str, kind: type):
+    """`[goal] max_sessions` / `max_hours`: missing or 0 is no limit (None), a positive number is kept, anything
+    else is refused naming the key (goal-run-no-default-cap D1)."""
+    value = goal.get(key, 0)
+    allowed = (int,) if kind is int else (int, float)
+    if isinstance(value, bool) or not isinstance(value, allowed) or value < 0:
+        raise ConfigError(f"goal.{key} must be 0 (no limit) or more, not {value!r}")
+    return kind(value) if value else None
 
 
 def _keep_awake(value) -> KeepAwake:
@@ -304,8 +314,8 @@ def load(path: str | Path, legacy_note: str | None = None) -> Config:
         keep_awake=_keep_awake(loop["keep_awake"]) if "keep_awake" in loop else KEEP_AWAKE_DEFAULT,
         owner_team=str(data.get("owner_team", "owner")),
         backlog_prefixes=_backlog_prefixes(data["backlog_prefixes"]) if "backlog_prefixes" in data else None,
-        goal_max_sessions=int(goal.get("max_sessions", 40)),
-        goal_max_hours=float(goal.get("max_hours", 12)),
+        goal_max_sessions=_goal_limit(goal, "max_sessions", int),
+        goal_max_hours=_goal_limit(goal, "max_hours", float),
         parallel_sessions=loop.get("parallel_sessions", 1),
         notes=tuple(n for n in (legacy_note, run_dir_note) if n),
         name=name.strip() if name else None,
@@ -332,8 +342,6 @@ def load(path: str | Path, legacy_note: str | None = None) -> Config:
     ps = cfg.parallel_sessions
     if isinstance(ps, bool) or not isinstance(ps, int) or ps < 1:
         raise ConfigError(f"loop.parallel_sessions must be an integer of 1 or more, not {ps!r}")
-    if cfg.goal_max_sessions <= 0 or cfg.goal_max_hours <= 0:
-        raise ConfigError("goal.max_sessions and goal.max_hours must be positive")
     pct = cfg.usage_pause_percent
     if isinstance(pct, bool) or not isinstance(pct, int) or not 1 <= pct <= 100:
         raise ConfigError(f"loop.usage_pause_percent must be an integer from 1 to 100, not {pct!r}")

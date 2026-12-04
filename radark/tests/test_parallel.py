@@ -496,6 +496,7 @@ def test_goal_check_names_work_not_yet_in_session(env):
     check = next(c for c in env.claude_calls() if c["env"]["HARNESS_TEAM"] == "product")
     assert f"backend {B}" in prompt_of(check)
     assert d.goal.empty_continues == 0  # it ran next to work: waiting is no stall
+    assert d.goal.checks_in_row == 0  # nor a goal check in a row (goal-run-no-default-cap D5)
 
 
 def test_idle_ask_without_running_work_has_no_section(env):
@@ -540,6 +541,7 @@ def test_no_repeated_goal_check_while_waiting(env):
     d.loop()
     assert [e["team"] for e in log_events(env, "session_start")] == ["backend", "product"]
     assert d.goal.empty_continues == 0  # waiting for running work is no stall
+    assert d.goal.checks_in_row == 0  # a check next to running work is not counted (goal-run-no-default-cap D5)
 
 
 # ---- dry-run (task 3.7)
